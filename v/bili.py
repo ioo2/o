@@ -18,7 +18,7 @@ SITE = "https://www.bilibili.com"
 API = "https://api.bilibili.com"
 UA = "vivo250"
 _DEFAULT_COOKIE = (
-   "SESSDATA=37ca1d36%2C1810638153%2C91d13%2Ab1CjBhe_k3rEaT8VeeNtqpFTopOfdFR0nPZyS9j-L_bHxsx1lVq6c9qkzNbWY9AHEcZm8SVkxHdllSYmswYWcxV3ZkQno4SEVodjBEWFIzLWVOVURmalJSOWRoaFhPSEt3OGFnYnNRaG1ycldqQVk1dFd1MHBkM1hnZ2xZTW5yOTZYZlIwcVZBdF9nIIEC;"
+   "SESSDATA=13f461ee%2C1811468174%2C508d7%2Ab1CjATNXl8rtj06cqUbz5Qfwg0okwYToxRdjgvNydfwPVurCvH4pP-SxkZcz9d1c-uTuYSVm14SldmRENxbC1ZWWFHLVY5LUtnY1Myc2lSZ3dJblJjcUlpOVZlTzBpeHRQVS1OZW5KdTRuNzE3U3JDMlNyMTFHeUV1blg2dW1IR1IzOHpkT2xFaTNnIIEC;"
 )
 def _sanitize_cookie(cookie_str):
     if not cookie_str:
