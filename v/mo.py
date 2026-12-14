@@ -1499,7 +1499,7 @@ class Spider(Spider):
                                    f"+{it['share_fid_token']}")
                     lines.append((len(eps), "#".join(eps)))
             for i, (cnt, urls) in enumerate(sorted(lines, key=lambda x: -x[0])):
-                play_from.append(f" ")
+                play_from.append(label)
                 play_url.append(urls)
         if not play_from:
             play_from, play_url = ["提示"], ["夸克/UC分享已失效或未找到可用链接，请返回换一条$none"]
