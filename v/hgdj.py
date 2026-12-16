@@ -1297,7 +1297,8 @@ def _video_model_v5_tab(video_id: str, ct_hint: int = 0) -> dict[str, Any]:
 
 SITE = "https://hongguoduanju.com"
 EPISODE_PREFIX = "hg-episode-v1:"
-QUALITY_TIERS = (("超清", "1080"), ("高清", "750"), ("标准", "540"), ("流畅", "480"), ("极速", "360"))
+QUALITY_TIERS = (("恒轩", "1080"),)
+
 VIDEO_URL = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1"
 VIDEO_HOSTS = (
     "api5-normal-sinfonlineb.fqnovel.com",
@@ -9047,8 +9048,8 @@ def _pick_track(tracks: list, want: str = "") -> tuple:
 
 
 def _quality_lines() -> list:
-    """线路栏用的清晰度列表：[(显示名, 档位), ...]，从高到低。"""
-    return [("%sP" % tier, tier) for _, tier in QUALITY_TIERS]
+    return [(name, tier) for name, tier in QUALITY_TIERS]
+
 
 
 def _build_play(pairs: list, tiers: Any) -> tuple:
