@@ -9858,10 +9858,6 @@ HG_RANK_DEFAULT_BOARD = "ranklist_subscribe"
 HG_RANK_BOARDS = [
     ("推荐榜", "ranklist_hot_sc"),
     ("热播榜", "ranklist_hot_play_sc"),
-    ("臻果榜", "ranklist_prestige"),
-    ("新剧榜", "ranklist_new_rank_sc"),
-    ("热搜榜", "ranklist_hot_search_sc"),
-    ("必看榜", "ranklist_must_watch"),
     ("收藏榜", "ranklist_followed"),
     ("预约榜", HG_RANK_DEFAULT_BOARD),
 ]
