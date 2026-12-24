@@ -1,1632 +1,1033 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-import http.client as _lsp_http
-import json
-import os
-import re
-import ssl as _lsp_ssl
-import requests
-import base64
-import sys
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote, urlsplit as _lsp_urlsplit
-
-import requests
-try:
-    from requests.adapters import HTTPAdapter
-    from urllib3.util.retry import Retry
-except Exception:
-    HTTPAdapter = None
-    Retry = None
-
-sys.path.append('..')
-try:
-    from base.spider import Spider
-except ImportError:
-    class Spider(object):
-        def init(self, extend=""):
-            pass
-
-try:
-    from bs4 import BeautifulSoup
-except ImportError:
-    BeautifulSoup = None
-
-MOBILE_UA = ("Mozilla/5.0 (Linux; Android 11; M2007J3SC Build/RKQ1.200826.002; wv) "
-             "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/77.0.3865.120 "
-             "MQQBrowser/6.2 TBS/045714 Mobile Safari/537.36")
-PC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-         "uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 "
-         "Safari/537.36 Channel/pckk_other_ch")
-GUEST_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-
-VIDEO_EXT = ('.mp4', '.mkv', '.ts', '.iso', '.rmvb', '.avi', '.mov', '.mpeg', '.mpg',
-             '.wmv', '.3gp', '.asf', '.m4v', '.flv', '.vob', '.strm', '.tp', '.f4v',
-             '.webm', '.m2ts', '.ogv')
-
-PAN_RES = [
-    ("夸克", re.compile(r"https?://pan\.quark\.cn/s/[0-9a-zA-Z]+(?:\?pwd=\w+)?")),
-    ("UC", re.compile(r"https?://drive\.uc\.cn/s/[0-9a-zA-Z]+(?:\?[a-zA-Z0-9_=&%-]+)?")),
-]
-
-SITE = {'id': '木偶',
-        'name': '木偶',
-        'type': 'webshare',
-        'site': ['https://123.666291.xyz',
-                 'https://666.666291.xyz',
-                 'https://www.muou.site',
-                 'https://www.muou.asia']}
-
-
-def make_session(ua=MOBILE_UA):
-    s = requests.Session()
-    s.headers.update({"User-Agent": ua})
-    if HTTPAdapter is not None and Retry is not None:
-        try:
-            retry = Retry(total=1, backoff_factor=0.2, status_forcelist=[429, 500, 502, 503])
-            adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=32)
-            s.mount("https://", adapter)
-            s.mount("http://", adapter)
-        except Exception:
-            pass
-    return s
-
-
-def _ensure_url(site):
-    if site.get("_url_ok"):
-        return
-    ok = False
-    for u in site["site"]:
-        try:
-            r = site["session"].head(u, timeout=3, allow_redirects=True)
-            if r.status_code < 400:
-                site["url"] = u
-                ok = True
-                break
-        except Exception:
-            continue
-    site["_url_ok"] = True
-    if not ok:
-        site["_dead_until"] = time.time() + 300
-
-
-def http_get(session, url, timeout=8, headers=None, binary=False):
-    r = session.get(url, timeout=timeout, headers=headers or {})
-    r.encoding = 'utf-8'
-    return r.content if binary else r.text
-
-
-def _abs(base, href):
-    if not href:
-        return ""
-    if href.startswith("//"):
-        return "https:" + href
-    if href.startswith("/"):
-        return base + href
-    if href.startswith("http"):
-        return href
-    return base + "/" + href
-
-
-PLAY2DETAIL_RE = re.compile(r"/(?:index\.php/)?vod/play/id/(\d+)[^\"']*")
-
-
-def _to_detail_url(url):
-    m = PLAY2DETAIL_RE.search(url or "")
-    if not m:
-        return url
-    base = url.split("/index.php")[0].split("/vod/")[0]
-    return f"{base}/index.php/vod/detail/id/{m.group(1)}.html"
-
-
-def _extract_pans(text):
-    found = {}
-    for name, rx in PAN_RES:
-        for m in rx.finditer(text or ""):
-            u = m.group(0).rstrip("\\\"'.,;)")
-            if u not in found.setdefault(name, []):
-                found[name].append(u)
-    return found
-
-
-class QuarkDrive:
-    NAME = "夸克"
-    PC_API = "https://drive-pc.quark.cn/1/clouddrive"
-    RICH_PREVIEW_URLS = [
-        ("https://drive.quark.cn/1/clouddrive/share/sharepage/rich_text/preview", "https://vt.quark.cn"),
-    ]
-    VIDEO_ATTEMPTS = [
-        ("https://drive.quark.cn/1/clouddrive", "h5", "https://vt.quark.cn"),
-        ("https://drive.quark.cn/1/clouddrive", "pc", "https://pan.quark.cn"),
-        ("https://drive-h.quark.cn/1/clouddrive", "h5", "https://pan.quark.cn"),
-    ]
-    SHARE_RE = re.compile(r"https?://pan\.quark\.cn/s/([0-9a-zA-Z]+)")
-    SHARE_BASE = "https://pan.quark.cn/s/"
-    REFERER = "https://pan.quark.cn/"
-    PR = "ucpro"
-    DL_PR = "pc"
-    CDN_HINTS = ("drive.quark.cn", "dl-c-")
-
-    def __init__(self, cookie=""):
-        self.cookie = cookie
-        self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": PC_UA if cookie else GUEST_UA,
-            "Referer": self.REFERER,
-            "Accept": "application/json, text/plain, */*",
-        })
-        self._stoken_cache = {}
-
-    @classmethod
-    def _parse_share(cls, share_url, passcode=""):
-        s = (share_url or "").strip()
-        m = cls.SHARE_RE.search(s)
-        if not m:
-            return "", ""
-        pwd_id = m.group(1)
-        url_pwd = ""
-        if "pwd=" in s:
-            url_pwd = s.split("pwd=", 1)[1].split("&", 1)[0].split("#", 1)[0]
-        return pwd_id, (passcode or url_pwd or "")
-
-    def _headers(self):
-        h = {
-            "Referer": self.REFERER,
-            "User-Agent": PC_UA if self.cookie else GUEST_UA,
-            "Accept": "application/json, text/plain, */*",
-        }
-        if self.cookie:
-            h["Cookie"] = self.cookie
-        return h
-
-    def _cdn_clean_headers(self):
-        return {"User-Agent": GUEST_UA, "Accept": "*/*", "Accept-Encoding": "identity"}
-
-    def cookie_header(self):
-        parts = []
-        ck = getattr(self.session, "cookies", None)
-        try:
-            if isinstance(ck, dict):
-                parts += ["%s=%s" % (k, v) for k, v in ck.items()]
-            else:
-                for c in ck:
-                    parts.append("%s=%s" % (c.name, c.value))
-        except Exception:
-            pass
-        if self.cookie:
-            parts.append(self.cookie)
-        return "; ".join(parts)
-
-    def _post_json(self, url, body, headers=None, timeout=20):
-        hdrs = {"User-Agent": PC_UA if self.cookie else GUEST_UA,
-                "Content-Type": "application/json; charset=utf-8"}
-        if headers:
-            hdrs.update(headers)
-        resp = self.session.post(url, json=body, headers=hdrs, timeout=timeout)
-        resp.encoding = "utf-8"
-        return resp.text
-
-    def share_token(self, pwd_id, passcode=""):
-        url = f"{self.PC_API}/share/sharepage/token?__t={int(time.time() * 1000)}"
-        body = {"pwd_id": pwd_id, "passcode": passcode or ""}
-        try:
-            text = self._post_json(url, body, self._headers())
-            data = json.loads(text)
-        except Exception:
-            return {}, ""
-        if data.get("code") != 0:
-            return data, ""
-        stoken = (data.get("data") or {}).get("stoken", "")
-        if stoken:
-            self._stoken_cache[pwd_id] = stoken
-        return data, stoken
-
-    def _get_stoken(self, pwd_id, passcode=""):
-        if pwd_id in self._stoken_cache:
-            return self._stoken_cache[pwd_id]
-        _, stoken = self.share_token(pwd_id, passcode)
-        return stoken
-
-    def list_videos(self, share_url, passcode="", limit=0):
-        pwd_id, pc = self._parse_share(share_url, passcode)
-        if not pwd_id:
-            return []
-        try:
-            stoken = self._get_stoken(pwd_id, pc)
-        except Exception:
-            return []
-        if not stoken:
-            return []
-        out = []
-        self._walk(pwd_id, stoken, "0", out, depth=0, limit=limit, pdir_token="")
-        return out
-
-    def _walk(self, pwd_id, stoken, pdir_fid, out, depth, limit=0, pdir_token=""):
-        if depth > 12 or (limit and len(out) >= limit):
-            return
-        page = 1
-        while True:
-            params = {
-                "pr": self.PR, "fr": "pc",
-                "pwd_id": pwd_id, "stoken": stoken,
-                "pdir_fid": pdir_fid, "force": 0,
-                "_fetch_banner": 0, "_fetch_share": 0, "_fetch_total": 1,
-                "_sort": "file_type:asc,file_name:asc",
-                "share_fid_token": pdir_token,
-                "_page": page, "_size": 50,
-            }
-            try:
-                r = self.session.get(f"{self.PC_API}/share/sharepage/detail",
-                                     params=params, headers=self._headers(), timeout=15)
-                r.encoding = "utf-8"
-                data = r.json()
-            except Exception:
-                break
-            if data.get("code") != 0:
-                break
-            items = (data.get("data") or {}).get("list") or []
-            if not items:
-                break
-            for it in items:
-                is_dir = bool(it.get("dir")) or it.get("file_type") == 0
-                if is_dir:
-                    self._walk(pwd_id, stoken, it.get("fid", "0"), out, depth + 1,
-                               limit, pdir_token=it.get("share_fid_token", "") or "")
-                else:
-                    fname = it.get("file_name", "未命名")
-                    is_video = (it.get("category") in (1, 2)
-                                or fname.lower().endswith(VIDEO_EXT))
-                    if (it.get("file") or it.get("file_type") == 1) and is_video:
-                        out.append({"fid": it.get("fid", ""),
-                                    "file_name": fname,
-                                    "size": it.get("size", 0) or 0,
-                                    "share_fid_token": it.get("share_fid_token", "") or "",
-                                    "pwd_id": pwd_id, "stoken": stoken})
-                if limit and len(out) >= limit:
-                    return
-            meta = data.get("metadata") or {}
-            size = meta.get("_size", 50)
-            count = meta.get("_count", len(items))
-            total = meta.get("_total", len(items))
-            if count < size or page * size >= total:
-                break
-            page += 1
-
-    @staticmethod
-    def _iter_video_urls(data):
-        if isinstance(data, dict):
-            for v in data.values():
-                yield from QuarkDrive._iter_video_urls(v)
-        elif isinstance(data, list):
-            for v in data:
-                yield from QuarkDrive._iter_video_urls(v)
-        elif isinstance(data, str) and data.startswith("http"):
-            yield data
-
-    def _rich_preview(self, pwd_id, stoken, fid, fid_token):
-        for url, site in self.RICH_PREVIEW_URLS:
-            headers = {
-                "User-Agent": GUEST_UA,
-                "Accept": "application/json, text/plain, */*",
-                "Referer": site + "/",
-                "Origin": site,
-                "x-clouddrive-st": "null",
-            }
-            params = {
-                "fid": fid, "fid_token": fid_token,
-                "fr": "h5", "pr": self.PR,
-                "pwd_id": pwd_id, "stoken": stoken,
-            }
-            try:
-                r = self.session.get(url, params=params, headers=headers, timeout=15)
-                if "text/html" in r.headers.get("Content-Type", "").lower():
-                    continue
-                d = r.json()
-                if d.get("code") != 0:
-                    continue
-                dl = (d.get("data") or {}).get("download_url") or ""
-                if dl:
-                    return dl
-            except Exception:
-                continue
-        return ""
-
-    def _video_preview(self, pwd_id, stoken, fid, fid_token):
-        fallback_m3u8 = ""
-        for base, fr, site in self.VIDEO_ATTEMPTS:
-            headers = {
-                "User-Agent": GUEST_UA,
-                "Accept": "application/json, text/plain, */*",
-                "Referer": site + "/",
-                "Origin": site,
-                "x-clouddrive-st": "null",
-            }
-            params = {
-                "fid": fid, "fid_token": fid_token,
-                "fr": fr, "pr": self.PR,
-                "pwd_id": pwd_id, "stoken": stoken,
-                "resolution": "low,normal,high,super,2k,4k",
-                "supports": "fmp4,m3u8,dolby_vision",
-            }
-            try:
-                r = self.session.get(base + "/share/sharepage/video/preview",
-                                     params=params, headers=headers, timeout=15)
-                if "text/html" in r.headers.get("Content-Type", "").lower():
-                    continue
-                d = r.json()
-                if d.get("code") != 0:
-                    continue
-                data = d.get("data") or {}
-                for v in self._iter_video_urls(data):
-                    if any(hint in v for hint in self.CDN_HINTS):
-                        if ".m3u8" not in v.lower():
-                            return v
-                        if not fallback_m3u8:
-                            fallback_m3u8 = v
-            except Exception:
-                continue
-        return fallback_m3u8
-
-    def _warm_session(self, pwd_id, stoken):
-        names = set()
-        ck = getattr(self.session, "cookies", None)
-        try:
-            if isinstance(ck, dict):
-                names = set(ck.keys())
-            else:
-                names = {c.name for c in ck}
-        except Exception:
-            pass
-        if "__pugs" in names:
-            return
-        try:
-            self._walk(pwd_id, stoken, "0", [], depth=0, limit=1)
-        except Exception:
-            pass
-
-    def _file_download(self, pwd_id, stoken, fid, fid_token):
-        self._warm_session(pwd_id, stoken)
-        body = {"fids": [fid], "fids_token": [fid_token], "pwd_id": pwd_id, "stoken": stoken}
-        url = f"{self.PC_API}/file/download?pr={self.DL_PR}&fr=pc"
-        try:
-            text = self._post_json(url, body, self._headers())
-            data = json.loads(text)
-        except Exception:
-            return {}
-        arr = data.get("data") or []
-        if not arr:
-            return {}
-        it = arr[0]
-        dl = it.get("download_url", "") or ""
-        if not dl:
-            return {}
-        h = {"User-Agent": PC_UA, "Accept-Encoding": "identity", "Referer": self.REFERER.rstrip("/")}
-        ck = self.cookie_header()
-        if ck:
-            h["Cookie"] = ck
-        return {"url": dl, "size": int(it.get("size") or 0),
-                "name": it.get("file_name", ""), "headers": h}
-
-    def download_info(self, pwd_id, fid, fid_token):
-        try:
-            stoken = self._get_stoken(pwd_id) or ""
-        except Exception:
-            stoken = ""
-        if not stoken:
-            return {}
-        if self.cookie:
-            res = self._file_download(pwd_id, stoken, fid, fid_token)
-            if res.get("url"):
-                return res
-        dl = self._rich_preview(pwd_id, stoken, fid, fid_token)
-        if not dl:
-            dl = self._video_preview(pwd_id, stoken, fid, fid_token)
-        if dl:
-            return {"url": dl, "size": 0, "name": "", "headers": self._cdn_clean_headers()}
-        if not self.cookie:
-            return self._file_download(pwd_id, stoken, fid, fid_token)
-        return {}
-
-    def download_url_anon(self, pwd_id, fid, fid_token):
-        return self.download_info(pwd_id, fid, fid_token).get("url", "") or ""
-
-    def play_anonymous(self, pwd_id, fid, fid_token):
-        info = self.download_info(pwd_id, fid, fid_token)
-        dl = info.get("url", "") or ""
-        if not dl:
-            return {"parse": 0, "url": "", "header": self._headers()}
-        return {"parse": 0, "url": dl, "header": info.get("headers") or self._cdn_clean_headers()}
-
-    def stream_alive(self, dl, timeout=6, headers=None):
-        if not dl:
-            return False
-        h = dict(headers or self._cdn_clean_headers())
-        h["Range"] = "bytes=0-0"
-        try:
-            try:
-                r = requests.get(dl, headers=h, stream=True, timeout=timeout)
-            except TypeError:
-                r = requests.get(dl, headers=h, timeout=timeout)
-            ok = r.status_code in (200, 206)
-            try:
-                r.close()
-            except Exception:
-                pass
-            return ok
-        except Exception:
-            return False
-
-
-class UCDrive(QuarkDrive):
-    NAME = "UC"
-    PC_API = "https://pc-api.uc.cn/1/clouddrive"
-    RICH_PREVIEW_URLS = [
-        ("https://pc-api.uc.cn/1/clouddrive/share/sharepage/rich_text/preview", "https://drive.uc.cn"),
-        ("https://drive.uc.cn/1/clouddrive/share/sharepage/rich_text/preview", "https://drive.uc.cn"),
-    ]
-    VIDEO_ATTEMPTS = [
-        ("https://pc-api.uc.cn/1/clouddrive", "h5", "https://drive.uc.cn"),
-        ("https://pc-api.uc.cn/1/clouddrive", "pc", "https://drive.uc.cn"),
-        ("https://drive.uc.cn/1/clouddrive", "h5", "https://drive.uc.cn"),
-    ]
-    SHARE_RE = re.compile(r"https?://drive\.uc\.cn/s/([0-9a-zA-Z]+)")
-    SHARE_BASE = "https://drive.uc.cn/s/"
-    REFERER = "https://drive.uc.cn/"
-    PR = "UCBrowser"
-    DL_PR = "UCBrowser"
-    CDN_HINTS = ("drive.uc.cn", "uc.cn", "dl-c-", "quark.cn")
-
-
-_LSP_TL = threading.local()
-
-
-class LocalStreamProxy:
-    _inst = None
-    _tls_ctx = None
-    _tls_lock = threading.Lock()
-
-    @classmethod
-    def instance(cls):
-        if cls._inst is None:
-            cls._inst = cls()
-        return cls._inst
-
-    def __init__(self):
-        self._srv = None
-        self._port = 0
-        self._items = {}
-        self._seq = 0
-        self._lock = threading.Lock()
-        self.thread = 16
-        self.block = 512 << 10
-        self.preload = 4 << 20
-        self.cache_max = 16 << 20
-        self._pool = ThreadPoolExecutor(max_workers=40)
-        self._warm_pool = ThreadPoolExecutor(max_workers=8)
-
-    def _ensure_server(self):
-        if self._srv is not None:
-            return True
-        try:
-            import http.server as _hs
-            import socketserver as _ss
-            outer = self
-
-            class _Handler(_hs.BaseHTTPRequestHandler):
-                protocol_version = "HTTP/1.1"
-                timeout = 30
-
-                def log_message(self, *a):
-                    pass
-
-                def do_HEAD(self):
-                    self.do_GET()
-
-                def do_GET(self):
-                    outer._handle(self)
-
-            class _Server(_ss.ThreadingMixIn, _hs.HTTPServer):
-                daemon_threads = True
-                allow_reuse_address = True
-
-                def handle_error(self, request, client_address):
-                    pass
-
-            self._srv = _Server(("127.0.0.1", 0), _Handler)
-            self._port = self._srv.server_address[1]
-            threading.Thread(target=self._srv.serve_forever,
-                             kwargs={"poll_interval": 0.3}, daemon=True).start()
-            return True
-        except Exception:
-            self._srv = None
-            return False
-
-    def base_url(self):
-        return "http://127.0.0.1:%d" % self._port
-
-    def register(self, url, headers=None, size=0, refresh=None):
-        if not url or not self._ensure_server():
-            return ""
-        it = {"url": url, "headers": dict(headers or {}), "size": int(size or 0),
-              "refresh": refresh, "cache": {}, "corder": [], "csize": 0, "busy": {},
-              "_clock": threading.Lock()}
-        with self._lock:
-            self._seq += 1
-            sid = "%08x" % ((self._seq * 2654435761) & 0xFFFFFFFF)
-            self._items[sid] = it
-            if len(self._items) > 96:
-                for k in list(self._items.keys())[:48]:
-                    self._items.pop(k, None)
-        self._start_warm(it)
-        return sid
-
-    @staticmethod
-    def _tls():
-        if LocalStreamProxy._tls_ctx is None:
-            with LocalStreamProxy._tls_lock:
-                if LocalStreamProxy._tls_ctx is None:
-                    try:
-                        LocalStreamProxy._tls_ctx = _lsp_ssl._create_unverified_context()
-                    except Exception:
-                        ctx = _lsp_ssl.create_default_context()
-                        ctx.check_hostname = False
-                        ctx.verify_mode = _lsp_ssl.CERT_NONE
-                        LocalStreamProxy._tls_ctx = ctx
-        return LocalStreamProxy._tls_ctx
-
-    @staticmethod
-    def _split(url):
-        u = _lsp_urlsplit(url)
-        scheme = (u.scheme or "https").lower()
-        host = u.hostname or ""
-        port = u.port or (443 if scheme == "https" else 80)
-        path = u.path or "/"
-        if u.query:
-            path += "?" + u.query
-        return scheme, host, port, path
-
-    def _conn(self, url):
-        scheme, host, port, _p = self._split(url)
-        key = (scheme, host, port)
-        c = getattr(_LSP_TL, "c", None)
-        if c is not None and getattr(_LSP_TL, "k", None) == key:
-            return c
-        if c is not None:
-            try:
-                c.close()
-            except Exception:
-                pass
-        if scheme == "https":
-            c = _lsp_http.HTTPSConnection(host, port, timeout=30, context=self._tls())
-        else:
-            c = _lsp_http.HTTPConnection(host, port, timeout=30)
-        _LSP_TL.c = c
-        _LSP_TL.k = key
-        return c
-
-    @staticmethod
-    def _drop():
-        c = getattr(_LSP_TL, "c", None)
-        if c is not None:
-            try:
-                c.close()
-            except Exception:
-                pass
-        _LSP_TL.c = None
-        _LSP_TL.k = None
-
-    def _maybe_refresh(self, it):
-        if not it.get("refresh"):
-            return False
-        lock = it.setdefault("_rlock", threading.Lock())
-        with lock:
-            if time.time() - it.get("_refreshed_at", 0) < 15:
-                return bool(it.get("url"))
-            it["_refreshed_at"] = time.time()
-            try:
-                url, headers = it["refresh"]() or ("", {})
-                if url:
-                    it["url"] = url
-                    it["headers"] = dict(headers or {})
-                    return True
-            except Exception:
-                pass
-            return False
-
-    def _fetch_block(self, it, start, end):
-        sh = int(it.get("shift") or 0)
-        want = end - start + 1
-        if want <= 0:
-            return b""
-        for attempt in range(3):
-            url = it.get("url") or ""
-            if not url:
-                return b""
-            h = dict(it.get("headers") or {})
-            h["Range"] = "bytes=%d-%d" % (start + sh, end + sh)
-            h["Accept-Encoding"] = "identity"
-            h.setdefault("User-Agent", "Mozilla/5.0")
-            try:
-                _scheme, _host, _port, path = self._split(url)
-                c = self._conn(url)
-                c.request("GET", path, headers=h)
-                r = c.getresponse()
-                if r.status not in (200, 206):
-                    try:
-                        r.read(8192)
-                    except Exception:
-                        pass
-                    self._drop()
-                    if self._maybe_refresh(it):
-                        continue
-                    return b""
-                buf, got = [], 0
-                while got < want:
-                    d = r.read(min(131072, want - got))
-                    if not d:
-                        break
-                    buf.append(d)
-                    got += len(d)
-                if r.status == 200:
-                    # 上游忽略 Range 返回全量流时主动断开连接，避免残留数据污染长连接复用
-                    self._drop()
-                if got >= want:
-                    return b"".join(buf)[:want]
-                self._drop()
-            except Exception:
-                self._drop()
-                if attempt < 2 and self._maybe_refresh(it):
-                    continue
-        return b""
-
-    def _total_size(self, it):
-        if it.get("size"):
-            return it["size"]
-        lock = it.setdefault("_slock", threading.Lock())
-        with lock:
-            if it.get("size"):
-                return it["size"]
-            sh = int(it.get("shift") or 0)
-            url = it.get("url") or ""
-            try:
-                h = dict(it.get("headers") or {})
-                h["Range"] = "bytes=%d-%d" % (sh, sh)
-                h["Accept-Encoding"] = "identity"
-                h.setdefault("User-Agent", "Mozilla/5.0")
-                _scheme, _host, _port, path = self._split(url)
-                c = self._conn(url)
-                c.request("GET", path, headers=h)
-                r = c.getresponse()
-                m = re.search(r"/(\d+)\s*$", r.getheader("Content-Range") or "")
-                if m:
-                    it["size"] = int(m.group(1))
-                ct = r.getheader("Content-Type")
-                if ct:
-                    it["ctype"] = ct
-                try:
-                    r.read(4096)
-                except Exception:
-                    pass
-                self._drop()
-            except Exception:
-                self._drop()
-        return it.get("size") or 0
-
-    @staticmethod
-    def _parse_range(hdr, total):
-        start, end = 0, (total - 1 if total else 0)
-        if hdr:
-            m = re.search(r"bytes=(\d*)-(\d*)", hdr)
-            if m:
-                s, e = m.group(1), m.group(2)
-                if s == "" and e:
-                    n = int(e)
-                    start = max(0, total - n)
-                    end = total - 1
-                else:
-                    start = int(s or 0)
-                    end = int(e) if e else (total - 1 if total else start)
-        if total and end >= total:
-            end = total - 1
-        if end < start:
-            end = start
-        return start, end
-
-    def _sniff(self, it):
-        lock = it.setdefault("_slock", threading.Lock())
-        with lock:
-            if "_sniffed" in it:
-                return
-            it["_sniffed"] = True
-            head = b""
-            try:
-                head = self._fetch_range(it, 0, 511) or b""
-            except Exception:
-                pass
-            it["shift"], it["ctype"] = self._sniff_head(head, it.get("url") or "")
-
-    @staticmethod
-    def _sniff_head(head, url):
-        shift, ctype = 0, ""
-        if head:
-            i = head.find(b"\x1a\x45\xdf\xa3", 0, 48)
-            j = head.find(b"ftyp", 0, 48)
-            if j >= 4 and not (8 <= int.from_bytes(head[j - 4:j], "big") <= 64):
-                j = -1
-            if i >= 0 and (j < 4 or i <= j - 4):
-                shift, ctype = i, "video/x-matroska"
-            elif j >= 4:
-                shift = j - 4
-                ctype = "video/quicktime" if head[j + 4:j + 6] == b"qt" else "video/mp4"
-            elif head[:3] == b"FLV":
-                ctype = "video/x-flv"
-            elif len(head) >= 377 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47:
-                ctype = "video/mp2t"
-            elif head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
-                ctype = "audio/mpeg"
-        if not ctype:
-            ctype = LocalStreamProxy._ext_mime(url)
-        return shift, ctype
-
-    @staticmethod
-    def _ext_mime(url):
-        ext = os.path.splitext((url or "").split("?")[0].lower())[1]
-        return {".mp4": "video/mp4", ".mkv": "video/x-matroska", ".flv": "video/x-flv",
-                ".ts": "video/mp2t", ".m3u8": "application/vnd.apple.mpegurl",
-                ".avi": "video/x-msvideo", ".mov": "video/quicktime"}.get(ext, "video/mp4")
-
-    def _fetch_range(self, it, start, end):
-        return self._fetch_block(it, start, end)
-
-    def _chunk(self, off):
-        if off < (16 << 20):
-            return 64 << 10
-        if off < (64 << 20):
-            return 128 << 10
-        return max(65536, int(self.block or (256 << 10)))
-
-    def _cache_get(self, it, p, expected_len):
-        clock = it.get("_clock")
-        if clock is None:
-            hit = it.get("cache", {}).get(p)
-            return hit if (hit is not None and len(hit) == expected_len) else None
-        with clock:
-            hit = it.get("cache", {}).get(p)
-            return hit if (hit is not None and len(hit) == expected_len) else None
-
-    def _cache_put(self, it, p, d):
-        clock = it.setdefault("_clock", threading.Lock())
-        with clock:
-            cache = it.get("cache")
-            if cache is None or p in cache:
-                return
-            cache[p] = d
-            it["csize"] = it.get("csize", 0) + len(d)
-            order = it.setdefault("corder", [])
-            order.append(p)
-            cap = max(4 << 20, int(self.cache_max or (16 << 20)))
-            while it["csize"] > cap and order:
-                k = order.pop(0)
-                old = cache.pop(k, None)
-                if old is not None:
-                    it["csize"] -= len(old)
-
-    def _queue_block(self, it, p, b, pool=None):
-        want_len = b - p + 1
-        clock = it.setdefault("_clock", threading.Lock())
-        with clock:
-            hit = it.get("cache", {}).get(p)
-            if hit is not None and len(hit) == want_len:
-                return None
-            busy = it.setdefault("busy", {})
-            cur = busy.get(p)
-            if cur is not None and cur[0] == b and not cur[1].cancelled():
-                return cur[1]
-            f = (pool or self._pool).submit(self._fetch_block, it, p, b)
-            busy[p] = (b, f)
-
-        def _done(ff, p=p, b=b):
-            d = b""
-            if not ff.cancelled():
-                try:
-                    d = ff.result()
-                except Exception:
-                    d = b""
-            if d and len(d) == b - p + 1:
-                self._cache_put(it, p, d)
-            with clock:
-                cur2 = it.get("busy", {}).get(p)
-                if cur2 is not None and cur2[1] is ff:
-                    it["busy"].pop(p, None)
-
-        f.add_done_callback(_done)
-        return f
-
-    def _start_warm(self, it):
-        if it.get("warm") or self.preload <= 0:
-            return
-        it["warm"] = True
-
-        def run():
-            try:
-                self._sniff(it)
-                total = self._total_size(it) - int(it.get("shift") or 0)
-                if total <= 0:
-                    return
-                top = min(total, self.preload)
-                jobs, p = [], 0
-                while p < top:
-                    b = min(top - 1, p + self._chunk(p) - 1)
-                    jobs.append((p, b))
-                    p = b + 1
-                for a, b in jobs:
-                    self._queue_block(it, a, b, pool=self._warm_pool)
-            except Exception:
-                pass
-
-        try:
-            threading.Thread(target=run, daemon=True).start()
-        except Exception:
-            pass
-
-    def _pump(self, it, handler, start, end):
-        total = end - start + 1
-        if total <= 0:
-            return True
-        wfile = handler.wfile
-        bounds, pos = [], start
-        while pos <= end:
-            b = min(end, pos + self._chunk(pos - start) - 1)
-            bounds.append((pos, b))
-            pos = b + 1
-        n = len(bounds)
-        W = max(1, int(self.thread or 16))
-        look = min(n, W + max(4, W // 2))
-        pending = {}
-        idx = 0
-
-        def push(i):
-            p, b = bounds[i]
-            hit = self._cache_get(it, p, b - p + 1)
-            if hit is not None:
-                pending[p] = hit
-                return
-            pending[p] = self._queue_block(it, p, b)
-
-        while idx < look:
-            push(idx)
-            idx += 1
-
-        ok = True
-        try:
-            for k in range(n):
-                p, b = bounds[k]
-                v = pending.pop(p, None)
-                if v is None:
-                    hit = self._cache_get(it, p, b - p + 1)
-                    if hit is not None:
-                        v = hit
-                    else:
-                        v = self._queue_block(it, p, b) or self._pool.submit(self._fetch_block, it, p, b)
-                if isinstance(v, bytes):
-                    d = v
-                else:
-                    try:
-                        d = v.result(timeout=90)
-                    except Exception:
-                        d = b""
-                if not d:
-                    ok = False
-                    break
-                try:
-                    wfile.write(d)
-                    wfile.flush()
-                except Exception:
-                    ok = False
-                    break
-                while idx < n and len(pending) < look:
-                    push(idx)
-                    idx += 1
-        finally:
-            if not ok and pending:
-                for v in pending.values():
-                    if not isinstance(v, bytes) and hasattr(v, "cancel"):
-                        try:
-                            v.cancel()
-                        except Exception:
-                            pass
-        return ok
-
-    @staticmethod
-    def _empty(handler, code):
-        try:
-            handler.send_response(code)
-            handler.send_header("Content-Length", "0")
-            handler.end_headers()
-        except Exception:
-            pass
-
-    def _handle(self, handler):
-        try:
-            path = handler.path.split("?")[0].strip("/")
-            parts = path.split("/")
-            if len(parts) != 2 or parts[0] not in ("s", "probe"):
-                self._empty(handler, 404)
-                return
-            mode, sid = parts
-            with self._lock:
-                it = self._items.get(sid)
-            if not it:
-                self._empty(handler, 404)
-                return
-            if mode == "probe":
-                body = self._fetch_range(it, 0, 255)
-                handler.send_response(200 if body else 502)
-                handler.send_header("Content-Type", "application/octet-stream")
-                handler.send_header("Content-Length", str(len(body)))
-                handler.end_headers()
-                if body:
-                    handler.wfile.write(body)
-                return
-            self._sniff(it)
-            total = self._total_size(it) - int(it.get("shift") or 0)
-            if total <= 0:
-                self._empty(handler, 502)
-                return
-            raw = handler.headers.get("Range") or ""
-            first = re.search(r"bytes=(\d+)", raw)
-            if first and total and int(first.group(1)) >= total:
-                handler.send_response(416)
-                handler.send_header("Content-Range", "bytes */%d" % total)
-                handler.send_header("Content-Length", "0")
-                handler.end_headers()
-                return
-            start, end = self._parse_range(raw, total)
-            length = end - start + 1
-            has_range = bool(handler.headers.get("Range"))
-            handler.send_response(206 if has_range else 200)
-            handler.send_header("Content-Type", it.get("ctype") or self._ext_mime(it.get("url") or ""))
-            handler.send_header("Accept-Ranges", "bytes")
-            handler.send_header("Content-Length", str(length))
-            if has_range:
-                handler.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
-            handler.end_headers()
-            if handler.command == "HEAD":
-                return
-            if not self._pump(it, handler, start, end):
-                handler.close_connection = True
-        except Exception:
-            try:
-                handler.send_response(500)
-                handler.send_header("Content-Length", "0")
-                handler.end_headers()
-            except Exception:
-                pass
-
-
-FILTERS_WEBSHARE = {
-    "cateId": [{"n": "电影", "v": "1"}, {"n": "剧集", "v": "2"}, {"n": "综艺", "v": "3"},
-               {"n": "动漫", "v": "4"}, {"n": "纪录片", "v": "5"}, {"n": "短剧", "v": "26"}],
-    "class": [{"n": "全部", "v": ""}, {"n": "Netflix", "v": "Netflix"},
-              {"n": "惊悚", "v": "惊悚"}, {"n": "悬疑", "v": "悬疑"}, {"n": "剧情", "v": "剧情"},
-              {"n": "灾难", "v": "灾难"}, {"n": "冒险", "v": "冒险"}, {"n": "动作", "v": "动作"},
-              {"n": "科幻", "v": "科幻"}, {"n": "喜剧", "v": "喜剧"}, {"n": "爱情", "v": "爱情"},
-              {"n": "奇幻", "v": "奇幻"}, {"n": "恐怖", "v": "恐怖"}, {"n": "战争", "v": "战争"},
-              {"n": "犯罪", "v": "犯罪"}, {"n": "动画", "v": "动画"}, {"n": "古装", "v": "古装"},
-              {"n": "武侠", "v": "武侠"}, {"n": "权谋", "v": "权谋"}, {"n": "家庭", "v": "家庭"},
-              {"n": "历史", "v": "历史"}, {"n": "传记", "v": "传记"}, {"n": "警匪", "v": "警匪"},
-              {"n": "江湖", "v": "江湖"}, {"n": "职场", "v": "职场"}, {"n": "音乐", "v": "音乐"},
-              {"n": "歌舞", "v": "歌舞"}, {"n": "运动", "v": "运动"}, {"n": "励志", "v": "励志"},
-              {"n": "同xing", "v": "同xing"}, {"n": "换身", "v": "换身"}],
-    "area": [{"n": "全部", "v": ""}, {"n": "大陆", "v": "大陆"}, {"n": "香港", "v": "香港"},
-             {"n": "台湾", "v": "台湾"}, {"n": "美国", "v": "美国"}, {"n": "韩国", "v": "韩国"},
-             {"n": "日本", "v": "日本"}, {"n": "英国", "v": "英国"}, {"n": "泰国", "v": "泰国"},
-             {"n": "法国", "v": "法国"}, {"n": "印度", "v": "印度"}, {"n": "西班牙", "v": "西班牙"},
-             {"n": "俄罗斯", "v": "俄罗斯"}, {"n": "加拿大", "v": "加拿大"},
-             {"n": "澳大利亚", "v": "澳大利亚"}, {"n": "意大利", "v": "意大利"},
-             {"n": "德国", "v": "德国"}, {"n": "其他", "v": "其他"}],
-    "year": [{"n": "全部", "v": ""}] + [{"n": str(y), "v": str(y)} for y in range(2026, 1999, -1)],
-    "by": [{"n": "最新", "v": "time"}, {"n": "最热", "v": "hits"}, {"n": "高分好评", "v": "score"}],
-}
-
-CAT_ALIASES = {
-    "4":  ("动漫", "动画", "卡通"),
-    "2":  ("剧集", "电视剧", "连续剧"),
-    "1":  ("电影", "影片"),
-    "3":  ("综艺", "娱乐"),
-    "5":  ("纪录片", "纪录"),
-    "26": ("短剧", "微短剧"),
-}
-_CAT_SKIP_PREFIX = ("更多", "全部", "查看", "首页")
-
-
-def maccms_categories(site):
-    return FILTERS_WEBSHARE["cateId"]
-
-
-def webshare_type_map(site):
-    if "_typemap" in site:
-        return site["_typemap"]
-    tmap = None
-    try:
-        _ensure_url(site)
-        pairs = []
-        for path in ("/", "/index.php/vod/show/id/1.html"):
-            try:
-                html = http_get(site["session"], site["url"] + path, timeout=8)
-            except Exception:
-                continue
-            if BeautifulSoup is not None:
-                soup = BeautifulSoup(html, "html.parser")
-                for a in soup.select("a[href*='/vod/type/id/'], a[href*='/vod/show/id/']"):
-                    m = re.search(r"/id/(\d+)", a.get("href", ""))
-                    name = (a.get("title") or a.get_text(strip=True) or "").strip()
-                    if m and name:
-                        pairs.append((m.group(1), name))
-            else:
-                for m in re.finditer(r'<a[^>]*href="[^"]*/vod/(?:type|show)/id/(\d+)[^"]*"[^>]*>(.*?)</a>',
-                                     html, re.S):
-                    name = re.sub(r"<[^>]+>", "", m.group(2)).strip()
-                    if name:
-                        pairs.append((m.group(1), name))
-            if pairs:
-                break
-        clean, seen = [], set()
-        for rid, name in pairs:
-            name = name.replace("\xa0", "").replace("&nbsp;", "").strip()
-            if not name or name.startswith(_CAT_SKIP_PREFIX) or (rid, name) in seen:
-                continue
-            seen.add((rid, name))
-            clean.append((rid, name))
-        if clean:
-            tmap = {}
-            for std, aliases in CAT_ALIASES.items():
-                for rid, name in clean:
-                    if any(a in name for a in aliases):
-                        tmap.setdefault(std, rid)
-                        break
-            if not tmap:
-                ids = {rid for rid, _ in clean}
-                if {"1", "2", "3", "4"} <= ids:
-                    tmap = {"1": "1", "2": "2", "3": "3", "4": "4"}
-    except Exception:
-        tmap = None
-    site["_typemap"] = tmap
-    return tmap
-
-
-def resolve_webshare_cat(site, std_id):
-    tmap = webshare_type_map(site)
-    if tmap is None:
-        return str(std_id)
-    return tmap.get(str(std_id))
-
-
-def maccms_category_url(site, cat_id, pg, extend):
-    extend = extend or {}
-    cls = quote(extend.get("class", "") or "")
-    area = quote(extend.get("area", "") or "")
-    year = extend.get("year", "") or ""
-    by = extend.get("by", "") or ""
-    if cls or area or year or by:
-        u = f"{site['url']}/index.php/vod/show"
-        if area:
-            u += f"/area/{area}"
-        if by:
-            u += f"/by/{by}"
-        if cls:
-            u += f"/class/{cls}"
-        u += f"/id/{cat_id}/page/{pg}"
-        if year:
-            u += f"/year/{year}"
-        return u + ".html"
-    return f"{site['url']}/index.php/vod/show/id/{cat_id}/page/{pg}.html"
-
-
-def maccms_parse_list(site, html):
-    if BeautifulSoup is None:
-        return []
-    soup = BeautifulSoup(html, "html.parser")
-    vods = []
-    for item in soup.select(".module-item"):
-        link = item.select_one(".module-item-pic a") or item.select_one("a")
-        if link is None and item.name == "a" and item.get("href"):
-            link = item
-        title = item.select_one(".module-item-title") or item.select_one(".module-poster-item-title")
-        pic = item.select_one(".module-item-pic img") or item.select_one("img")
-        remark = item.select_one(".module-item-text") or item.select_one(".module-item-note")
-        if link and (title or link.get("title")):
-            vods.append({
-                "vod_id": _to_detail_url(_abs(site["url"], link.get("href", ""))),
-                "vod_name": (title.get_text(strip=True) if title else "") or link.get("title", ""),
-                "vod_pic": (pic.get("data-src") or pic.get("data-original") or pic.get("src")) if pic else "",
-                "vod_remarks": remark.get_text(strip=True) if remark else "",
-            })
-    if not vods:
-        for item in soup.select(".module-card-item, .module-search-item, .module-items .module-item"):
-            link = item.select_one("a")
-            pic = item.select_one("img")
-            if link and link.get("href"):
-                name = link.get("title") or (pic.get("alt") if pic else "") or link.get_text(strip=True)
-                vods.append({"vod_id": _to_detail_url(_abs(site["url"], link["href"])),
-                             "vod_name": name,
-                             "vod_pic": (pic.get("data-src") or pic.get("src")) if pic else "",
-                             "vod_remarks": ""})
-    return vods
-
-
-def maccms_category_html(site, tid, pg, extend):
-    cat_id = (extend or {}).get("cateId") or maccms_categories(site)[0]["v"]
-    if site["type"] == "webshare":
-        cat_id = resolve_webshare_cat(site, cat_id)
-        if cat_id is None:
-            return []
-    html = http_get(site["session"], maccms_category_url(site, cat_id, pg, extend or {}))
-    return maccms_parse_list(site, html)
-
-
-def maccms_search(site, key, pg):
-    url = f"{site['url']}/index.php/vod/search/page/{pg}/wd/{quote(key)}.html"
-    html = http_get(site["session"], url)
-    if BeautifulSoup is None:
-        return []
-    soup = BeautifulSoup(html, "html.parser")
-    vods = []
-    for card in soup.select(".module-search-item"):
-        link = card.select_one("a")
-        title = card.select_one("h3") or card.select_one(".module-item-title")
-        pic = card.select_one("img")
-        remark = card.select_one(".video-info-aux") or card.select_one(".module-item-text")
-        if link and title:
-            vods.append({
-                "vod_id": _to_detail_url(_abs(site["url"], link.get("href", ""))),
-                "vod_name": title.get_text(strip=True),
-                "vod_pic": (pic.get("data-src") or pic.get("src")) if pic else "",
-                "vod_remarks": remark.get_text(strip=True) if remark else "",
-            })
-    if not vods:
-        vods = maccms_parse_list(site, html)
-    return vods
-
-
-def maccms_detail_pans(site, detail_url):
-    html = http_get(site["session"], _to_detail_url(detail_url), timeout=10)
-    found = {}
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(html, "html.parser")
-        for row in soup.select(".module-row-text"):
-            link_elem = row.select_one("[data-clipboard-text]")
-            if link_elem:
-                url = link_elem.get("data-clipboard-text", "")
-                for name, rx in PAN_RES:
-                    if rx.search(url):
-                        found.setdefault(name, [])
-                        if url not in found[name]:
-                            found[name].append(url)
-    if not found:
-        found = _extract_pans(html)
-    return found, html
-
-
-def maccms_api_list(site, cat_id, pg):
-    try:
-        url = (f"{site['url']}/index.php/ajax/data?mid=1&tid={quote(str(cat_id))}"
-               f"&page={pg}&limit=20")
-        data = json.loads(http_get(site["session"], url, timeout=8))
-    except Exception:
-        return [], []
-    if not isinstance(data, dict) or str(data.get("code")) not in ("1", "200"):
-        return [], []
-    items = data.get("list") or []
-    vods = []
-    for it in items:
-        name = (it.get("vod_name") or "").strip()
-        if not name:
-            continue
-        link = it.get("detail_link") or ""
-        if not link:
-            vid = it.get("vod_id")
-            link = f"/index.php/vod/detail/id/{vid}.html" if vid else ""
-        if not link:
-            continue
-        pic = it.get("vod_pic") or ""
-        if pic and not pic.startswith("http"):
-            pic = _abs(site["url"], pic)
-        vods.append({"vod_id": _to_detail_url(_abs(site["url"], link)),
-                     "vod_name": name,
-                     "vod_pic": pic,
-                     "vod_remarks": it.get("vod_remarks") or (it.get("vod_time") or "")[:10]})
-    return vods, items
-
-
-def _maccms_api_match(items, cat_id):
-    if len(items) < 3:
-        return False
-    want = str(cat_id)
-    hit = 0
-    for it in items:
-        if str(it.get("type_id")) == want or str(it.get("type_id_1")) == want:
-            hit += 1
-    return hit >= len(items) * 0.9
-
-
-def maccms_category(site, tid, pg, extend):
-    ext = dict(extend or {})
-    cat_id = ext.get("cateId") or maccms_categories(site)[0]["v"]
-    if site["type"] == "webshare":
-        real = resolve_webshare_cat(site, cat_id)
-        if real is None:
-            return []
-        cache = site.setdefault("_api_ok", {})
-        key = str(real)
-        if cache.get(key) is not False:
-            vods, raw = maccms_api_list(site, real, pg)
-            if vods and _maccms_api_match(raw, real):
-                cache[key] = True
-                return vods
-            if pg == 1:
-                cache[key] = False
-    return maccms_category_html(site, tid, pg, extend)
-
-
-class Spider(Spider):
-    def __init__(self):
-        self.site = None
-        self.quark = None
-        self.uc = None
-        self.proxy = None
-        self.accel_on = True
-        self.fast_filter = True
-        self._play_cache = {}
-        self._slow_cache = {}
-        self._link_cache = {}
-        self._proxy_ok_at = 0
-
-    def getDependence(self):
-        return []
-
-    def init(self, extend=""):
-        try:
-            ext = json.loads(extend) if isinstance(extend, str) and extend else (extend or {})
-        except Exception:
-            ext = {}
-        site = dict(SITE)
-        site["session"] = make_session()
-        site["url"] = site["site"][0]
-        ck = ext.get(SITE["id"] + "cookie", "")
-        if SITE["type"] == "bbs" and ck:
-            site["extra_headers"] = {"Cookie": ck}
-        self.site = site
-        self.quark = QuarkDrive(ext.get("quark_cookie", "") or ext.get("cookie", ""))
-        self.uc = UCDrive(ext.get("uc_cookie", ""))
-        self.proxy = LocalStreamProxy.instance()
-        self.accel_on = str(ext.get("accel", "1")).strip().lower() not in ("0", "false", "no", "off")
-        try:
-            self.proxy.thread = max(1, min(64, int(ext.get("accel_thread", "16") or 16)))
-        except Exception:
-            self.proxy.thread = 16
-        try:
-            blk_kb = int(ext.get("accel_block_kb", "512") or 512)
-            self.proxy.block = max(128, min(2048, blk_kb)) << 10
-        except Exception:
-            self.proxy.block = 512 << 10
-        self.fast_filter = str(ext.get("fast", "1")) == "1"
-        self._play_cache = {}
-        self._slow_cache = {}
-        self._link_cache = {}
-        self._proxy_ok_at = 0
-
-    def getName(self):
-        return SITE["name"]
-
-    def homeContent(self, filter):
-        classes = [{"type_id": c["v"], "type_name": c["n"]} for c in FILTERS_WEBSHARE["cateId"]]
-        res = {"class": classes}
-        if filter:
-            f = FILTERS_WEBSHARE
-            rows = [{"key": "cateId", "name": "分类", "value": f["cateId"]},
-                    {"key": "by", "name": "排序", "value": f["by"]},
-                    {"key": "class", "name": "类型", "value": f["class"]},
-                    {"key": "area", "name": "地区", "value": f["area"]},
-                    {"key": "year", "name": "年份", "value": f["year"]},
-                    {"key": "quark", "name": "夸克", "value": [{"n": "不限", "v": "0"}, {"n": "仅夸克免登", "v": "1"}]}]
-            res["filters"] = {c["type_id"]: rows for c in classes}
-        return res
-
-    def homeVideoContent(self):
-        return {"list": []}
-
-    def categoryContent(self, tid, pg, filter, extend):
-        pg = int(pg or 1)
-        _ensure_url(self.site)
-        ext = dict(extend or {})
-        if str(tid) != str(SITE["id"]) and not ext.get("cateId"):
-            ext["cateId"] = tid
-        try:
-            vods = maccms_category(self.site, tid, pg, ext)
-        except Exception:
-            vods = []
-        if vods and str(ext.get("quark")) == "1":
-            vods = self._verify_pan(vods, check_play=not self.fast_filter)
-        for v in vods:
-            v["vod_id"] = SITE["id"] + "@" + str(v["vod_id"])
-        return {"list": vods, "page": pg, "pagecount": 999, "limit": 90, "total": 999999}
-
-    def searchContent(self, key, quick, pg="1"):
-        pg = int(pg or 1)
-        _ensure_url(self.site)
-        try:
-            vods = maccms_search(self.site, key, pg)
-        except Exception:
-            vods = []
-        for v in vods:
-            v["vod_id"] = SITE["id"] + "@" + str(v["vod_id"])
-        return {"list": vods}
-
-    def detailContent(self, array):
-        if not array:
-            return {"list": []}
-        vod_id = array[0]
-        if "@" not in vod_id:
-            pans = {}
-            for name, rx in PAN_RES:
-                if rx.search(vod_id):
-                    pans[name] = [vod_id]
-            if not pans:
-                return {"list": [{"vod_id": vod_id, "vod_name": vod_id, "vod_pic": "",
-                                  "vod_play_from": "直连$$$嗅探$$$解析",
-                                  "vod_play_url": "播放$%s$$$播放$%s$$$播放$%s" % (vod_id, vod_id, vod_id)}]}
-            return {"list": [self._build_vod(vod_id, vod_id, "", "", pans)]}
-        _, real_id = vod_id.split("@", 1)
-        _ensure_url(self.site)
-        try:
-            pans, raw_html = maccms_detail_pans(self.site, real_id)
-            soup = BeautifulSoup(raw_html, "html.parser") if BeautifulSoup else None
-            title = (soup.select_one("h1") or soup.select_one("title")).get_text(strip=True) if soup else ""
-            pic = ""
-            content = ""
-            if soup:
-                img = soup.select_one(".module-item-pic img") or soup.select_one(".video-cover img")
-                if img:
-                    pic = img.get("data-src") or img.get("src", "")
-                info = soup.select_one(".module-info-introduction-content") or soup.select_one(".vod_content")
-                content = info.get_text(strip=True) if info else ""
-            if not pans:
-                return {"list": [{"vod_id": vod_id, "vod_name": title or SITE["id"],
-                                  "vod_play_from": "提示",
-                                  "vod_play_url": "未找到夸克网盘链接$none"}]}
-            return {"list": [self._build_vod(vod_id, title, pic, content, pans)]}
-        except Exception:
-            return {"list": []}
-
-    def _vod_pan_links(self, real_id):
-        ent = self._link_cache.get(real_id)
-        if ent and time.time() - ent[1] < 1800:
-            return ent[0]
-        try:
-            pans, _ = maccms_detail_pans(self.site, real_id)
-            links = pans.get("夸克") or []
-        except Exception:
-            links = []
-        self._link_cache[real_id] = (links, time.time())
-        return links
-
-    def _quark_playable(self, url):
-        ent = self._play_cache.get(url)
-        if ent and time.time() - ent[1] < (ent[2] if len(ent) > 2 else 6 * 3600):
-            return ent[0]
-        ok = False
-        try:
-            items = self.quark.list_videos(url, limit=1)
-            if items:
-                it = items[0]
-                dl = self.quark.download_url_anon(it["pwd_id"], it["fid"], it["share_fid_token"])
-                ok = bool(dl)
-        except Exception:
-            ok = False
-        self._play_cache[url] = (ok, time.time(), 6 * 3600 if ok else 600)
-        return ok
-
-    def _verify_pan(self, vods, check_play=True):
-        def work(v):
-            links = self._vod_pan_links(v["vod_id"])
-            if not links:
-                return False
-            if not check_play:
-                return True
-            for u in links[:2]:
-                if self._quark_playable(u):
-                    return True
-            return False
-        with ThreadPoolExecutor(max_workers=16) as ex:
-            keep = list(ex.map(work, vods))
-        return [v for v, k in zip(vods, keep) if k]
-
-    def isVideoFormat(self, url):
-        return url.lower().endswith(VIDEO_EXT)
-
-    def manualVideoCheck(self):
-        return False
-
-    def localProxy(self, params):
-        return []
-
-    @staticmethod
-    def _fmt_size(sz):
-        try:
-            sz = int(sz or 0)
-        except Exception:
-            sz = 0
-        if sz >= 1073741824:
-            return f"{sz / 1073741824:.1f}G"
-        if sz > 0:
-            return f"{sz / 1048576:.0f}M"
-        return ""
-
-    def _ep_display(self, fname, idx, size=0):
-        raw = (fname or "").strip()
-        m = re.search(r"\.(mp4|mkv|avi|ts|m2ts|flv|wmv|mov|rmvb|rm|webm|m4v|mpg|mpeg|iso|m3u8)$", raw, re.I)
-        ext = m.group(1).upper() if m else ""
-        base = raw[:m.start()] if m else raw
-        sz = self._fmt_size(size)
-        parts = [base or str(idx)]
-        if sz:
-            parts.append(sz)
-        if ext:
-            parts.append(ext)
-        return " · ".join(parts)
-
-    def _build_vod(self, vod_id, title, pic, content, pans):
-        play_from, play_url = [], []
-        for pan_name, drive, prefix, label in (
-            ("夸克", self.quark, "Q~", "恒轩"),
-            ("UC", self.uc, "U~", "锦门"),
-        ):
-            lines = []
-            for link in pans.get(pan_name, []):
-                try:
-                    items = drive.list_videos(link, limit=500)
-                except Exception:
-                    items = []
-                if items:
-                    eps = []
-                    for i, it in enumerate(items):
-                        lb = self._ep_display(it["file_name"], i + 1, it.get("size"))
-                        eps.append(f"{lb}${prefix}{it['file_name']}__{it['fid']}+{it['pwd_id']}"
-                                   f"+{it['share_fid_token']}")
-                    lines.append((len(eps), "#".join(eps)))
-            for i, (cnt, urls) in enumerate(sorted(lines, key=lambda x: -x[0])):
-                play_from.append(label)
-                play_url.append(urls)
-        if not play_from:
-            play_from, play_url = ["提示"], ["夸克/UC分享已失效或未找到可用链接，请返回换一条$none"]
-        return {"vod_id": vod_id, "vod_name": title, "vod_pic": pic, "vod_content": content,
-                "vod_play_from": "$$$".join(play_from), "vod_play_url": "$$$".join(play_url)}
-
-    def _slow_link(self, url, headers, probe=98304, budget=0.35):
-        ent = self._slow_cache.get(url)
-        if ent and time.time() - ent[1] < 1800:
-            return ent[0]
-        slow = True
-        try:
-            h = dict(headers)
-            h["Range"] = "bytes=0-%d" % (probe - 1)
-            t0 = time.time()
-            r = requests.get(url, headers=h, stream=True, timeout=(6, 10))
-            if r.status_code not in (200, 206):
-                try:
-                    r.close()
-                except Exception:
-                    pass
-            else:
-                got = 0
-                for c in r.iter_content(32768):
-                    if not c:
-                        continue
-                    got += len(c)
-                    if got >= probe:
-                        break
-                try:
-                    r.close()
-                except Exception:
-                    pass
-                slow = got > 0 and (time.time() - t0) > budget
-        except Exception:
-            pass
-        self._slow_cache[url] = (slow, time.time())
-        return slow
-
-    def _proxy_alive(self, sid, timeout=5):
-        if time.time() - getattr(self, "_proxy_ok_at", 0) < 300:
-            return True
-        try:
-            url = "%s/probe/%s" % (self.proxy.base_url(), sid)
-            s = requests.Session()
-            s.trust_env = False
-            r = s.get(url, timeout=timeout, stream=True)
-            ok = r.status_code == 200
-            try:
-                r.close()
-            except Exception:
-                pass
-            if ok:
-                self._proxy_ok_at = time.time()
-            return ok
-        except Exception:
-            return False
-
-    def _pan_fresh_link(self, drive, pwd_id, fid, fid_token=None):
-        info = drive.download_info(pwd_id, fid, fid_token) if fid_token else {}
-        if not info:
-            try:
-                for it in drive.list_videos(drive.SHARE_BASE + pwd_id, limit=300):
-                    if it.get("fid") == fid:
-                        info = drive.download_info(pwd_id, fid, it["share_fid_token"])
-                        break
-            except Exception:
-                pass
-        dl = (info or {}).get("url") or ""
-        if not dl:
-            return "", {}, 0
-        h = (info or {}).get("headers") or drive._cdn_clean_headers()
-        return dl, h, int((info or {}).get("size") or 0)
-
-    def _pan_play(self, drive, pwd_id, fid, fid_token):
-        dl, headers, size = self._pan_fresh_link(drive, pwd_id, fid, fid_token)
-        if not dl:
-            return {"parse": 0, "msg": f"{drive.NAME}直链获取失败，请重试或换集"}
-        direct = {"parse": 0, "url": dl, "header": headers}
-        if not self.accel_on or ".m3u8" in dl.lower():
-            return direct
-        try:
-            if drive.cookie and not self._slow_link(dl, headers):
-                return direct
-            refresh = lambda: self._pan_fresh_link(drive, pwd_id, fid)[:2]
-            sid = self.proxy.register(dl, headers, size, refresh=refresh)
-            if not sid:
-                return direct
-            if not self._proxy_alive(sid):
-                return direct
-            return {"parse": 0, "url": "%s/s/%s" % (self.proxy.base_url(), sid),
-                    "header": {"User-Agent": headers.get("User-Agent", GUEST_UA)}}
-        except Exception:
-            return direct
-
-    def playerContent(self, flag, play_id, vipFlags):
-        if flag == "直连":
-            return {"parse": 0, "url": play_id}
-        if flag == "嗅探":
-            return {"parse": 1, "url": play_id}
-        if flag == "解析":
-            return {"parse": 2, "jx": 1, "url": play_id}
-        if play_id.startswith("http"):
-            for drive in (self.quark, self.uc):
-                if drive.SHARE_RE.search(play_id):
-                    try:
-                        items = drive.list_videos(play_id)
-                    except Exception:
-                        items = []
-                    if items:
-                        it = items[0]
-                        return self._pan_play(drive, it["pwd_id"], it["fid"], it["share_fid_token"])
-                    return {"parse": 0, "msg": f"{drive.NAME}分享解析失败，请重试"}
-            return {"parse": 0, "msg": "仅支持夸克/UC分享免登播放"}
-        if play_id.endswith(".htm") or "分享$" in flag + play_id or play_id == "none":
-            return {"parse": 0, "msg": "该分享解析失败或未找到可用夸克/UC链接，请重试或换线路"}
-        if play_id.startswith(("Q~", "U~")):
-            drive = self.quark if play_id.startswith("Q~") else self.uc
-            try:
-                rest = play_id[2:]
-                head, pwd_id, fid_token = rest.rsplit("+", 2)
-                fid = head.split("__", 1)[-1] if "__" in head else head
-                rst = self._pan_play(drive, pwd_id, fid, fid_token)
-                if rst.get("url"):
-                    return rst
-                return {"parse": 0, "msg": f"{drive.NAME}无限线路获取失败，请重试或换集"}
-            except Exception as e:
-                return {"parse": 0, "msg": f"{drive.NAME}解析失败: {e}"}
-        return {"parse": 0, "msg": "无法识别的播放地址"}
-
+_c = [
+"IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwojIC0qLSBjb2Rpbmc6IHV0Zi04IC0qLQppbXBvcnQgaHR0cC5j",
+"bGllbnQgYXMgX2xzcF9odHRwCmltcG9ydCBqc29uCmltcG9ydCBvcwppbXBvcnQgcmUKaW1wb3J0IHNz",
+"bCBhcyBfbHNwX3NzbAppbXBvcnQgcmVxdWVzdHMKaW1wb3J0IGJhc2U2NAppbXBvcnQgc3lzCmltcG9y",
+"dCB0aHJlYWRpbmcKaW1wb3J0IHRpbWUKZnJvbSBjb25jdXJyZW50LmZ1dHVyZXMgaW1wb3J0IFRocmVh",
+"ZFBvb2xFeGVjdXRvcgpmcm9tIHVybGxpYi5wYXJzZSBpbXBvcnQgcXVvdGUsIHVybHNwbGl0IGFzIF9s",
+"c3BfdXJsc3BsaXQKCmltcG9ydCByZXF1ZXN0cwp0cnk6CiAgICBmcm9tIHJlcXVlc3RzLmFkYXB0ZXJz",
+"IGltcG9ydCBIVFRQQWRhcHRlcgogICAgZnJvbSB1cmxsaWIzLnV0aWwucmV0cnkgaW1wb3J0IFJldHJ5",
+"CmV4Y2VwdCBFeGNlcHRpb246CiAgICBIVFRQQWRhcHRlciA9IE5vbmUKICAgIFJldHJ5ID0gTm9uZQoK",
+"c3lzLnBhdGguYXBwZW5kKCcuLicpCnRyeToKICAgIGZyb20gYmFzZS5zcGlkZXIgaW1wb3J0IFNwaWRl",
+"cgpleGNlcHQgSW1wb3J0RXJyb3I6CiAgICBjbGFzcyBTcGlkZXIob2JqZWN0KToKICAgICAgICBkZWYg",
+"aW5pdChzZWxmLCBleHRlbmQ9IiIpOgogICAgICAgICAgICBwYXNzCgp0cnk6CiAgICBmcm9tIGJzNCBp",
+"bXBvcnQgQmVhdXRpZnVsU291cApleGNlcHQgSW1wb3J0RXJyb3I6CiAgICBCZWF1dGlmdWxTb3VwID0g",
+"Tm9uZQoKTU9CSUxFX1VBID0gKCJNb3ppbGxhLzUuMCAoTGludXg7IEFuZHJvaWQgMTE7IE0yMDA3SjNT",
+"QyBCdWlsZC9SS1ExLjIwMDgyNi4wMDI7IHd2KSAiCiAgICAgICAgICAgICAiQXBwbGVXZWJLaXQvNTM3",
+"LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgVmVyc2lvbi80LjAgQ2hyb21lLzc3LjAuMzg2NS4xMjAgIgog",
+"ICAgICAgICAgICAgIk1RUUJyb3dzZXIvNi4yIFRCUy8wNDU3MTQgTW9iaWxlIFNhZmFyaS81MzcuMzYi",
+"KQpQQ19VQSA9ICgiTW96aWxsYS81LjAgKFdpbmRvd3MgTlQgMTAuMDsgV2luNjQ7IHg2NCkgQXBwbGVX",
+"ZWJLaXQvNTM3LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgIgogICAgICAgICAidWMtY2xvdWQtZHJpdmUv",
+"Mi41LjIwIENocm9tZS8xMDAuMC40ODk2LjE2MCBFbGVjdHJvbi8xOC4zLjUuNC1iNDc4NDkxMTAwICIK",
+"ICAgICAgICAgIlNhZmFyaS81MzcuMzYgQ2hhbm5lbC9wY2trX290aGVyX2NoIikKR1VFU1RfVUEgPSAo",
+"Ik1vemlsbGEvNS4wIChXaW5kb3dzIE5UIDEwLjA7IFdpbjY0OyB4NjQpIEFwcGxlV2ViS2l0LzUzNy4z",
+"NiAiCiAgICAgICAgICAgICIoS0hUTUwsIGxpa2UgR2Vja28pIENocm9tZS8xMjAuMC4wLjAgU2FmYXJp",
+"LzUzNy4zNiIpCgpWSURFT19FWFQgPSAoJy5tcDQnLCAnLm1rdicsICcudHMnLCAnLmlzbycsICcucm12",
+"YicsICcuYXZpJywgJy5tb3YnLCAnLm1wZWcnLCAnLm1wZycsCiAgICAgICAgICAgICAnLndtdicsICcu",
+"M2dwJywgJy5hc2YnLCAnLm00dicsICcuZmx2JywgJy52b2InLCAnLnN0cm0nLCAnLnRwJywgJy5mNHYn",
+"LAogICAgICAgICAgICAgJy53ZWJtJywgJy5tMnRzJywgJy5vZ3YnKQoKUEFOX1JFUyA9IFsKICAgICgi",
+"5aS45YWLIiwgcmUuY29tcGlsZShyImh0dHBzPzovL3BhblwucXVhcmtcLmNuL3MvWzAtOWEtekEtWl0r",
+"KD86XD9wd2Q9XHcrKT8iKSksCiAgICAoIlVDIiwgcmUuY29tcGlsZShyImh0dHBzPzovL2RyaXZlXC51",
+"Y1wuY24vcy9bMC05YS16QS1aXSsoPzpcP1thLXpBLVowLTlfPSYlLV0rKT8iKSksCl0KClNJVEUgPSB7",
+"J2lkJzogJ+acqOWBticsCiAgICAgICAgJ25hbWUnOiAn5pyo5YG2JywKICAgICAgICAndHlwZSc6ICd3",
+"ZWJzaGFyZScsCiAgICAgICAgJ3NpdGUnOiBbJ2h0dHBzOi8vMTIzLjY2NjI5MS54eXonLAogICAgICAg",
+"ICAgICAgICAgICdodHRwczovLzY2Ni42NjYyOTEueHl6JywKICAgICAgICAgICAgICAgICAnaHR0cHM6",
+"Ly93d3cubXVvdS5zaXRlJywKICAgICAgICAgICAgICAgICAnaHR0cHM6Ly93d3cubXVvdS5hc2lhJ119",
+"CgoKZGVmIG1ha2Vfc2Vzc2lvbih1YT1NT0JJTEVfVUEpOgogICAgcyA9IHJlcXVlc3RzLlNlc3Npb24o",
+"KQogICAgcy5oZWFkZXJzLnVwZGF0ZSh7IlVzZXItQWdlbnQiOiB1YX0pCiAgICBpZiBIVFRQQWRhcHRl",
+"ciBpcyBub3QgTm9uZSBhbmQgUmV0cnkgaXMgbm90IE5vbmU6CiAgICAgICAgdHJ5OgogICAgICAgICAg",
+"ICByZXRyeSA9IFJldHJ5KHRvdGFsPTEsIGJhY2tvZmZfZmFjdG9yPTAuMiwgc3RhdHVzX2ZvcmNlbGlz",
+"dD1bNDI5LCA1MDAsIDUwMiwgNTAzXSkKICAgICAgICAgICAgYWRhcHRlciA9IEhUVFBBZGFwdGVyKG1h",
+"eF9yZXRyaWVzPXJldHJ5LCBwb29sX2Nvbm5lY3Rpb25zPTgsIHBvb2xfbWF4c2l6ZT0zMikKICAgICAg",
+"ICAgICAgcy5tb3VudCgiaHR0cHM6Ly8iLCBhZGFwdGVyKQogICAgICAgICAgICBzLm1vdW50KCJodHRw",
+"Oi8vIiwgYWRhcHRlcikKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICBwYXNzCiAg",
+"ICByZXR1cm4gcwoKCmRlZiBfZW5zdXJlX3VybChzaXRlKToKICAgIGlmIHNpdGUuZ2V0KCJfdXJsX29r",
+"Iik6CiAgICAgICAgcmV0dXJuCiAgICBvayA9IEZhbHNlCiAgICBmb3IgdSBpbiBzaXRlWyJzaXRlIl06",
+"CiAgICAgICAgdHJ5OgogICAgICAgICAgICByID0gc2l0ZVsic2Vzc2lvbiJdLmhlYWQodSwgdGltZW91",
+"dD0zLCBhbGxvd19yZWRpcmVjdHM9VHJ1ZSkKICAgICAgICAgICAgaWYgci5zdGF0dXNfY29kZSA8IDQw",
+"MDoKICAgICAgICAgICAgICAgIHNpdGVbInVybCJdID0gdQogICAgICAgICAgICAgICAgb2sgPSBUcnVl",
+"CiAgICAgICAgICAgICAgICBicmVhawogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAg",
+"IGNvbnRpbnVlCiAgICBzaXRlWyJfdXJsX29rIl0gPSBUcnVlCiAgICBpZiBub3Qgb2s6CiAgICAgICAg",
+"c2l0ZVsiX2RlYWRfdW50aWwiXSA9IHRpbWUudGltZSgpICsgMzAwCgoKZGVmIGh0dHBfZ2V0KHNlc3Np",
+"b24sIHVybCwgdGltZW91dD04LCBoZWFkZXJzPU5vbmUsIGJpbmFyeT1GYWxzZSk6CiAgICByID0gc2Vz",
+"c2lvbi5nZXQodXJsLCB0aW1lb3V0PXRpbWVvdXQsIGhlYWRlcnM9aGVhZGVycyBvciB7fSkKICAgIHIu",
+"ZW5jb2RpbmcgPSAndXRmLTgnCiAgICByZXR1cm4gci5jb250ZW50IGlmIGJpbmFyeSBlbHNlIHIudGV4",
+"dAoKCmRlZiBfYWJzKGJhc2UsIGhyZWYpOgogICAgaWYgbm90IGhyZWY6CiAgICAgICAgcmV0dXJuICIi",
+"CiAgICBpZiBocmVmLnN0YXJ0c3dpdGgoIi8vIik6CiAgICAgICAgcmV0dXJuICJodHRwczoiICsgaHJl",
+"ZgogICAgaWYgaHJlZi5zdGFydHN3aXRoKCIvIik6CiAgICAgICAgcmV0dXJuIGJhc2UgKyBocmVmCiAg",
+"ICBpZiBocmVmLnN0YXJ0c3dpdGgoImh0dHAiKToKICAgICAgICByZXR1cm4gaHJlZgogICAgcmV0dXJu",
+"IGJhc2UgKyAiLyIgKyBocmVmCgoKUExBWTJERVRBSUxfUkUgPSByZS5jb21waWxlKHIiLyg/OmluZGV4",
+"XC5waHAvKT92b2QvcGxheS9pZC8oXGQrKVteXCInXSoiKQoKCmRlZiBfdG9fZGV0YWlsX3VybCh1cmwp",
+"OgogICAgbSA9IFBMQVkyREVUQUlMX1JFLnNlYXJjaCh1cmwgb3IgIiIpCiAgICBpZiBub3QgbToKICAg",
+"ICAgICByZXR1cm4gdXJsCiAgICBiYXNlID0gdXJsLnNwbGl0KCIvaW5kZXgucGhwIilbMF0uc3BsaXQo",
+"Ii92b2QvIilbMF0KICAgIHJldHVybiBmIntiYXNlfS9pbmRleC5waHAvdm9kL2RldGFpbC9pZC97bS5n",
+"cm91cCgxKX0uaHRtbCIKCgpkZWYgX2V4dHJhY3RfcGFucyh0ZXh0KToKICAgIGZvdW5kID0ge30KICAg",
+"IGZvciBuYW1lLCByeCBpbiBQQU5fUkVTOgogICAgICAgIGZvciBtIGluIHJ4LmZpbmRpdGVyKHRleHQg",
+"b3IgIiIpOgogICAgICAgICAgICB1ID0gbS5ncm91cCgwKS5yc3RyaXAoIlxcXCInLiw7KSIpCiAgICAg",
+"ICAgICAgIGlmIHUgbm90IGluIGZvdW5kLnNldGRlZmF1bHQobmFtZSwgW10pOgogICAgICAgICAgICAg",
+"ICAgZm91bmRbbmFtZV0uYXBwZW5kKHUpCiAgICByZXR1cm4gZm91bmQKCgpjbGFzcyBRdWFya0RyaXZl",
+"OgogICAgTkFNRSA9ICLlpLjlhYsiCiAgICBQQ19BUEkgPSAiaHR0cHM6Ly9kcml2ZS1wYy5xdWFyay5j",
+"bi8xL2Nsb3VkZHJpdmUiCiAgICBSSUNIX1BSRVZJRVdfVVJMUyA9IFsKICAgICAgICAoImh0dHBzOi8v",
+"ZHJpdmUucXVhcmsuY24vMS9jbG91ZGRyaXZlL3NoYXJlL3NoYXJlcGFnZS9yaWNoX3RleHQvcHJldmll",
+"dyIsICJodHRwczovL3Z0LnF1YXJrLmNuIiksCiAgICBdCiAgICBWSURFT19BVFRFTVBUUyA9IFsKICAg",
+"ICAgICAoImh0dHBzOi8vZHJpdmUucXVhcmsuY24vMS9jbG91ZGRyaXZlIiwgImg1IiwgImh0dHBzOi8v",
+"dnQucXVhcmsuY24iKSwKICAgICAgICAoImh0dHBzOi8vZHJpdmUucXVhcmsuY24vMS9jbG91ZGRyaXZl",
+"IiwgInBjIiwgImh0dHBzOi8vcGFuLnF1YXJrLmNuIiksCiAgICAgICAgKCJodHRwczovL2RyaXZlLWgu",
+"cXVhcmsuY24vMS9jbG91ZGRyaXZlIiwgImg1IiwgImh0dHBzOi8vcGFuLnF1YXJrLmNuIiksCiAgICBd",
+"CiAgICBTSEFSRV9SRSA9IHJlLmNvbXBpbGUociJodHRwcz86Ly9wYW5cLnF1YXJrXC5jbi9zLyhbMC05",
+"YS16QS1aXSspIikKICAgIFNIQVJFX0JBU0UgPSAiaHR0cHM6Ly9wYW4ucXVhcmsuY24vcy8iCiAgICBS",
+"RUZFUkVSID0gImh0dHBzOi8vcGFuLnF1YXJrLmNuLyIKICAgIFBSID0gInVjcHJvIgogICAgRExfUFIg",
+"PSAicGMiCiAgICBDRE5fSElOVFMgPSAoImRyaXZlLnF1YXJrLmNuIiwgImRsLWMtIikKCiAgICBkZWYg",
+"X19pbml0X18oc2VsZiwgY29va2llPSIiKToKICAgICAgICBzZWxmLmNvb2tpZSA9IGNvb2tpZQogICAg",
+"ICAgIHNlbGYuc2Vzc2lvbiA9IHJlcXVlc3RzLlNlc3Npb24oKQogICAgICAgIHNlbGYuc2Vzc2lvbi5o",
+"ZWFkZXJzLnVwZGF0ZSh7CiAgICAgICAgICAgICJVc2VyLUFnZW50IjogUENfVUEgaWYgY29va2llIGVs",
+"c2UgR1VFU1RfVUEsCiAgICAgICAgICAgICJSZWZlcmVyIjogc2VsZi5SRUZFUkVSLAogICAgICAgICAg",
+"ICAiQWNjZXB0IjogImFwcGxpY2F0aW9uL2pzb24sIHRleHQvcGxhaW4sICovKiIsCiAgICAgICAgfSkK",
+"ICAgICAgICBzZWxmLl9zdG9rZW5fY2FjaGUgPSB7fQoKICAgIEBjbGFzc21ldGhvZAogICAgZGVmIF9w",
+"YXJzZV9zaGFyZShjbHMsIHNoYXJlX3VybCwgcGFzc2NvZGU9IiIpOgogICAgICAgIHMgPSAoc2hhcmVf",
+"dXJsIG9yICIiKS5zdHJpcCgpCiAgICAgICAgbSA9IGNscy5TSEFSRV9SRS5zZWFyY2gocykKICAgICAg",
+"ICBpZiBub3QgbToKICAgICAgICAgICAgcmV0dXJuICIiLCAiIgogICAgICAgIHB3ZF9pZCA9IG0uZ3Jv",
+"dXAoMSkKICAgICAgICB1cmxfcHdkID0gIiIKICAgICAgICBpZiAicHdkPSIgaW4gczoKICAgICAgICAg",
+"ICAgdXJsX3B3ZCA9IHMuc3BsaXQoInB3ZD0iLCAxKVsxXS5zcGxpdCgiJiIsIDEpWzBdLnNwbGl0KCIj",
+"IiwgMSlbMF0KICAgICAgICByZXR1cm4gcHdkX2lkLCAocGFzc2NvZGUgb3IgdXJsX3B3ZCBvciAiIikK",
+"CiAgICBkZWYgX2hlYWRlcnMoc2VsZik6CiAgICAgICAgaCA9IHsKICAgICAgICAgICAgIlJlZmVyZXIi",
+"OiBzZWxmLlJFRkVSRVIsCiAgICAgICAgICAgICJVc2VyLUFnZW50IjogUENfVUEgaWYgc2VsZi5jb29r",
+"aWUgZWxzZSBHVUVTVF9VQSwKICAgICAgICAgICAgIkFjY2VwdCI6ICJhcHBsaWNhdGlvbi9qc29uLCB0",
+"ZXh0L3BsYWluLCAqLyoiLAogICAgICAgIH0KICAgICAgICBpZiBzZWxmLmNvb2tpZToKICAgICAgICAg",
+"ICAgaFsiQ29va2llIl0gPSBzZWxmLmNvb2tpZQogICAgICAgIHJldHVybiBoCgogICAgZGVmIF9jZG5f",
+"Y2xlYW5faGVhZGVycyhzZWxmKToKICAgICAgICByZXR1cm4geyJVc2VyLUFnZW50IjogR1VFU1RfVUEs",
+"ICJBY2NlcHQiOiAiKi8qIiwgIkFjY2VwdC1FbmNvZGluZyI6ICJpZGVudGl0eSJ9CgogICAgZGVmIGNv",
+"b2tpZV9oZWFkZXIoc2VsZik6CiAgICAgICAgcGFydHMgPSBbXQogICAgICAgIGNrID0gZ2V0YXR0cihz",
+"ZWxmLnNlc3Npb24sICJjb29raWVzIiwgTm9uZSkKICAgICAgICB0cnk6CiAgICAgICAgICAgIGlmIGlz",
+"aW5zdGFuY2UoY2ssIGRpY3QpOgogICAgICAgICAgICAgICAgcGFydHMgKz0gWyIlcz0lcyIgJSAoaywg",
+"dikgZm9yIGssIHYgaW4gY2suaXRlbXMoKV0KICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAg",
+"IGZvciBjIGluIGNrOgogICAgICAgICAgICAgICAgICAgIHBhcnRzLmFwcGVuZCgiJXM9JXMiICUgKGMu",
+"bmFtZSwgYy52YWx1ZSkpCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgcGFzcwog",
+"ICAgICAgIGlmIHNlbGYuY29va2llOgogICAgICAgICAgICBwYXJ0cy5hcHBlbmQoc2VsZi5jb29raWUp",
+"CiAgICAgICAgcmV0dXJuICI7ICIuam9pbihwYXJ0cykKCiAgICBkZWYgX3Bvc3RfanNvbihzZWxmLCB1",
+"cmwsIGJvZHksIGhlYWRlcnM9Tm9uZSwgdGltZW91dD0yMCk6CiAgICAgICAgaGRycyA9IHsiVXNlci1B",
+"Z2VudCI6IFBDX1VBIGlmIHNlbGYuY29va2llIGVsc2UgR1VFU1RfVUEsCiAgICAgICAgICAgICAgICAi",
+"Q29udGVudC1UeXBlIjogImFwcGxpY2F0aW9uL2pzb247IGNoYXJzZXQ9dXRmLTgifQogICAgICAgIGlm",
+"IGhlYWRlcnM6CiAgICAgICAgICAgIGhkcnMudXBkYXRlKGhlYWRlcnMpCiAgICAgICAgcmVzcCA9IHNl",
+"bGYuc2Vzc2lvbi5wb3N0KHVybCwganNvbj1ib2R5LCBoZWFkZXJzPWhkcnMsIHRpbWVvdXQ9dGltZW91",
+"dCkKICAgICAgICByZXNwLmVuY29kaW5nID0gInV0Zi04IgogICAgICAgIHJldHVybiByZXNwLnRleHQK",
+"CiAgICBkZWYgc2hhcmVfdG9rZW4oc2VsZiwgcHdkX2lkLCBwYXNzY29kZT0iIik6CiAgICAgICAgdXJs",
+"ID0gZiJ7c2VsZi5QQ19BUEl9L3NoYXJlL3NoYXJlcGFnZS90b2tlbj9fX3Q9e2ludCh0aW1lLnRpbWUo",
+"KSAqIDEwMDApfSIKICAgICAgICBib2R5ID0geyJwd2RfaWQiOiBwd2RfaWQsICJwYXNzY29kZSI6IHBh",
+"c3Njb2RlIG9yICIifQogICAgICAgIHRyeToKICAgICAgICAgICAgdGV4dCA9IHNlbGYuX3Bvc3RfanNv",
+"bih1cmwsIGJvZHksIHNlbGYuX2hlYWRlcnMoKSkKICAgICAgICAgICAgZGF0YSA9IGpzb24ubG9hZHMo",
+"dGV4dCkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICByZXR1cm4ge30sICIiCiAg",
+"ICAgICAgaWYgZGF0YS5nZXQoImNvZGUiKSAhPSAwOgogICAgICAgICAgICByZXR1cm4gZGF0YSwgIiIK",
+"ICAgICAgICBzdG9rZW4gPSAoZGF0YS5nZXQoImRhdGEiKSBvciB7fSkuZ2V0KCJzdG9rZW4iLCAiIikK",
+"ICAgICAgICBpZiBzdG9rZW46CiAgICAgICAgICAgIHNlbGYuX3N0b2tlbl9jYWNoZVtwd2RfaWRdID0g",
+"c3Rva2VuCiAgICAgICAgcmV0dXJuIGRhdGEsIHN0b2tlbgoKICAgIGRlZiBfZ2V0X3N0b2tlbihzZWxm",
+"LCBwd2RfaWQsIHBhc3Njb2RlPSIiKToKICAgICAgICBpZiBwd2RfaWQgaW4gc2VsZi5fc3Rva2VuX2Nh",
+"Y2hlOgogICAgICAgICAgICByZXR1cm4gc2VsZi5fc3Rva2VuX2NhY2hlW3B3ZF9pZF0KICAgICAgICBf",
+"LCBzdG9rZW4gPSBzZWxmLnNoYXJlX3Rva2VuKHB3ZF9pZCwgcGFzc2NvZGUpCiAgICAgICAgcmV0dXJu",
+"IHN0b2tlbgoKICAgIGRlZiBsaXN0X3ZpZGVvcyhzZWxmLCBzaGFyZV91cmwsIHBhc3Njb2RlPSIiLCBs",
+"aW1pdD0wKToKICAgICAgICBwd2RfaWQsIHBjID0gc2VsZi5fcGFyc2Vfc2hhcmUoc2hhcmVfdXJsLCBw",
+"YXNzY29kZSkKICAgICAgICBpZiBub3QgcHdkX2lkOgogICAgICAgICAgICByZXR1cm4gW10KICAgICAg",
+"ICB0cnk6CiAgICAgICAgICAgIHN0b2tlbiA9IHNlbGYuX2dldF9zdG9rZW4ocHdkX2lkLCBwYykKICAg",
+"ICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICByZXR1cm4gW10KICAgICAgICBpZiBub3Qg",
+"c3Rva2VuOgogICAgICAgICAgICByZXR1cm4gW10KICAgICAgICBvdXQgPSBbXQogICAgICAgIHNlbGYu",
+"X3dhbGsocHdkX2lkLCBzdG9rZW4sICIwIiwgb3V0LCBkZXB0aD0wLCBsaW1pdD1saW1pdCwgcGRpcl90",
+"b2tlbj0iIikKICAgICAgICByZXR1cm4gb3V0CgogICAgZGVmIF93YWxrKHNlbGYsIHB3ZF9pZCwgc3Rv",
+"a2VuLCBwZGlyX2ZpZCwgb3V0LCBkZXB0aCwgbGltaXQ9MCwgcGRpcl90b2tlbj0iIik6CiAgICAgICAg",
+"aWYgZGVwdGggPiAxMiBvciAobGltaXQgYW5kIGxlbihvdXQpID49IGxpbWl0KToKICAgICAgICAgICAg",
+"cmV0dXJuCiAgICAgICAgcGFnZSA9IDEKICAgICAgICB3aGlsZSBUcnVlOgogICAgICAgICAgICBwYXJh",
+"bXMgPSB7CiAgICAgICAgICAgICAgICAicHIiOiBzZWxmLlBSLCAiZnIiOiAicGMiLAogICAgICAgICAg",
+"ICAgICAgInB3ZF9pZCI6IHB3ZF9pZCwgInN0b2tlbiI6IHN0b2tlbiwKICAgICAgICAgICAgICAgICJw",
+"ZGlyX2ZpZCI6IHBkaXJfZmlkLCAiZm9yY2UiOiAwLAogICAgICAgICAgICAgICAgIl9mZXRjaF9iYW5u",
+"ZXIiOiAwLCAiX2ZldGNoX3NoYXJlIjogMCwgIl9mZXRjaF90b3RhbCI6IDEsCiAgICAgICAgICAgICAg",
+"ICAiX3NvcnQiOiAiZmlsZV90eXBlOmFzYyxmaWxlX25hbWU6YXNjIiwKICAgICAgICAgICAgICAgICJz",
+"aGFyZV9maWRfdG9rZW4iOiBwZGlyX3Rva2VuLAogICAgICAgICAgICAgICAgIl9wYWdlIjogcGFnZSwg",
+"Il9zaXplIjogNTAsCiAgICAgICAgICAgIH0KICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAg",
+"ciA9IHNlbGYuc2Vzc2lvbi5nZXQoZiJ7c2VsZi5QQ19BUEl9L3NoYXJlL3NoYXJlcGFnZS9kZXRhaWwi",
+"LAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgcGFyYW1zPXBhcmFtcywgaGVhZGVy",
+"cz1zZWxmLl9oZWFkZXJzKCksIHRpbWVvdXQ9MTUpCiAgICAgICAgICAgICAgICByLmVuY29kaW5nID0g",
+"InV0Zi04IgogICAgICAgICAgICAgICAgZGF0YSA9IHIuanNvbigpCiAgICAgICAgICAgIGV4Y2VwdCBF",
+"eGNlcHRpb246CiAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICBpZiBkYXRhLmdldCgiY29k",
+"ZSIpICE9IDA6CiAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICBpdGVtcyA9IChkYXRhLmdl",
+"dCgiZGF0YSIpIG9yIHt9KS5nZXQoImxpc3QiKSBvciBbXQogICAgICAgICAgICBpZiBub3QgaXRlbXM6",
+"CiAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICBmb3IgaXQgaW4gaXRlbXM6CiAgICAgICAg",
+"ICAgICAgICBpc19kaXIgPSBib29sKGl0LmdldCgiZGlyIikpIG9yIGl0LmdldCgiZmlsZV90eXBlIikg",
+"PT0gMAogICAgICAgICAgICAgICAgaWYgaXNfZGlyOgogICAgICAgICAgICAgICAgICAgIHNlbGYuX3dh",
+"bGsocHdkX2lkLCBzdG9rZW4sIGl0LmdldCgiZmlkIiwgIjAiKSwgb3V0LCBkZXB0aCArIDEsCiAgICAg",
+"ICAgICAgICAgICAgICAgICAgICAgICAgICBsaW1pdCwgcGRpcl90b2tlbj1pdC5nZXQoInNoYXJlX2Zp",
+"ZF90b2tlbiIsICIiKSBvciAiIikKICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAg",
+"ICAgZm5hbWUgPSBpdC5nZXQoImZpbGVfbmFtZSIsICLmnKrlkb3lkI0iKQogICAgICAgICAgICAgICAg",
+"ICAgIGlzX3ZpZGVvID0gKGl0LmdldCgiY2F0ZWdvcnkiKSBpbiAoMSwgMikKICAgICAgICAgICAgICAg",
+"ICAgICAgICAgICAgICAgICBvciBmbmFtZS5sb3dlcigpLmVuZHN3aXRoKFZJREVPX0VYVCkpCiAgICAg",
+"ICAgICAgICAgICAgICAgaWYgKGl0LmdldCgiZmlsZSIpIG9yIGl0LmdldCgiZmlsZV90eXBlIikgPT0g",
+"MSkgYW5kIGlzX3ZpZGVvOgogICAgICAgICAgICAgICAgICAgICAgICBvdXQuYXBwZW5kKHsiZmlkIjog",
+"aXQuZ2V0KCJmaWQiLCAiIiksCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICJmaWxl",
+"X25hbWUiOiBmbmFtZSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgInNpemUiOiBp",
+"dC5nZXQoInNpemUiLCAwKSBvciAwLAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAi",
+"c2hhcmVfZmlkX3Rva2VuIjogaXQuZ2V0KCJzaGFyZV9maWRfdG9rZW4iLCAiIikgb3IgIiIsCiAgICAg",
+"ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICJwd2RfaWQiOiBwd2RfaWQsICJzdG9rZW4iOiBz",
+"dG9rZW59KQogICAgICAgICAgICAgICAgaWYgbGltaXQgYW5kIGxlbihvdXQpID49IGxpbWl0OgogICAg",
+"ICAgICAgICAgICAgICAgIHJldHVybgogICAgICAgICAgICBtZXRhID0gZGF0YS5nZXQoIm1ldGFkYXRh",
+"Iikgb3Ige30KICAgICAgICAgICAgc2l6ZSA9IG1ldGEuZ2V0KCJfc2l6ZSIsIDUwKQogICAgICAgICAg",
+"ICBjb3VudCA9IG1ldGEuZ2V0KCJfY291bnQiLCBsZW4oaXRlbXMpKQogICAgICAgICAgICB0b3RhbCA9",
+"IG1ldGEuZ2V0KCJfdG90YWwiLCBsZW4oaXRlbXMpKQogICAgICAgICAgICBpZiBjb3VudCA8IHNpemUg",
+"b3IgcGFnZSAqIHNpemUgPj0gdG90YWw6CiAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICBw",
+"YWdlICs9IDEKCiAgICBAc3RhdGljbWV0aG9kCiAgICBkZWYgX2l0ZXJfdmlkZW9fdXJscyhkYXRhKToK",
+"ICAgICAgICBpZiBpc2luc3RhbmNlKGRhdGEsIGRpY3QpOgogICAgICAgICAgICBmb3IgdiBpbiBkYXRh",
+"LnZhbHVlcygpOgogICAgICAgICAgICAgICAgeWllbGQgZnJvbSBRdWFya0RyaXZlLl9pdGVyX3ZpZGVv",
+"X3VybHModikKICAgICAgICBlbGlmIGlzaW5zdGFuY2UoZGF0YSwgbGlzdCk6CiAgICAgICAgICAgIGZv",
+"ciB2IGluIGRhdGE6CiAgICAgICAgICAgICAgICB5aWVsZCBmcm9tIFF1YXJrRHJpdmUuX2l0ZXJfdmlk",
+"ZW9fdXJscyh2KQogICAgICAgIGVsaWYgaXNpbnN0YW5jZShkYXRhLCBzdHIpIGFuZCBkYXRhLnN0YXJ0",
+"c3dpdGgoImh0dHAiKToKICAgICAgICAgICAgeWllbGQgZGF0YQoKICAgIGRlZiBfcmljaF9wcmV2aWV3",
+"KHNlbGYsIHB3ZF9pZCwgc3Rva2VuLCBmaWQsIGZpZF90b2tlbik6CiAgICAgICAgZm9yIHVybCwgc2l0",
+"ZSBpbiBzZWxmLlJJQ0hfUFJFVklFV19VUkxTOgogICAgICAgICAgICBoZWFkZXJzID0gewogICAgICAg",
+"ICAgICAgICAgIlVzZXItQWdlbnQiOiBHVUVTVF9VQSwKICAgICAgICAgICAgICAgICJBY2NlcHQiOiAi",
+"YXBwbGljYXRpb24vanNvbiwgdGV4dC9wbGFpbiwgKi8qIiwKICAgICAgICAgICAgICAgICJSZWZlcmVy",
+"Ijogc2l0ZSArICIvIiwKICAgICAgICAgICAgICAgICJPcmlnaW4iOiBzaXRlLAogICAgICAgICAgICAg",
+"ICAgIngtY2xvdWRkcml2ZS1zdCI6ICJudWxsIiwKICAgICAgICAgICAgfQogICAgICAgICAgICBwYXJh",
+"bXMgPSB7CiAgICAgICAgICAgICAgICAiZmlkIjogZmlkLCAiZmlkX3Rva2VuIjogZmlkX3Rva2VuLAog",
+"ICAgICAgICAgICAgICAgImZyIjogImg1IiwgInByIjogc2VsZi5QUiwKICAgICAgICAgICAgICAgICJw",
+"d2RfaWQiOiBwd2RfaWQsICJzdG9rZW4iOiBzdG9rZW4sCiAgICAgICAgICAgIH0KICAgICAgICAgICAg",
+"dHJ5OgogICAgICAgICAgICAgICAgciA9IHNlbGYuc2Vzc2lvbi5nZXQodXJsLCBwYXJhbXM9cGFyYW1z",
+"LCBoZWFkZXJzPWhlYWRlcnMsIHRpbWVvdXQ9MTUpCiAgICAgICAgICAgICAgICBpZiAidGV4dC9odG1s",
+"IiBpbiByLmhlYWRlcnMuZ2V0KCJDb250ZW50LVR5cGUiLCAiIikubG93ZXIoKToKICAgICAgICAgICAg",
+"ICAgICAgICBjb250aW51ZQogICAgICAgICAgICAgICAgZCA9IHIuanNvbigpCiAgICAgICAgICAgICAg",
+"ICBpZiBkLmdldCgiY29kZSIpICE9IDA6CiAgICAgICAgICAgICAgICAgICAgY29udGludWUKICAgICAg",
+"ICAgICAgICAgIGRsID0gKGQuZ2V0KCJkYXRhIikgb3Ige30pLmdldCgiZG93bmxvYWRfdXJsIikgb3Ig",
+"IiIKICAgICAgICAgICAgICAgIGlmIGRsOgogICAgICAgICAgICAgICAgICAgIHJldHVybiBkbAogICAg",
+"ICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgY29udGludWUKICAgICAgICBy",
+"ZXR1cm4gIiIKCiAgICBkZWYgX3ZpZGVvX3ByZXZpZXcoc2VsZiwgcHdkX2lkLCBzdG9rZW4sIGZpZCwg",
+"ZmlkX3Rva2VuKToKICAgICAgICBmYWxsYmFja19tM3U4ID0gIiIKICAgICAgICBmb3IgYmFzZSwgZnIs",
+"IHNpdGUgaW4gc2VsZi5WSURFT19BVFRFTVBUUzoKICAgICAgICAgICAgaGVhZGVycyA9IHsKICAgICAg",
+"ICAgICAgICAgICJVc2VyLUFnZW50IjogR1VFU1RfVUEsCiAgICAgICAgICAgICAgICAiQWNjZXB0Ijog",
+"ImFwcGxpY2F0aW9uL2pzb24sIHRleHQvcGxhaW4sICovKiIsCiAgICAgICAgICAgICAgICAiUmVmZXJl",
+"ciI6IHNpdGUgKyAiLyIsCiAgICAgICAgICAgICAgICAiT3JpZ2luIjogc2l0ZSwKICAgICAgICAgICAg",
+"ICAgICJ4LWNsb3VkZHJpdmUtc3QiOiAibnVsbCIsCiAgICAgICAgICAgIH0KICAgICAgICAgICAgcGFy",
+"YW1zID0gewogICAgICAgICAgICAgICAgImZpZCI6IGZpZCwgImZpZF90b2tlbiI6IGZpZF90b2tlbiwK",
+"ICAgICAgICAgICAgICAgICJmciI6IGZyLCAicHIiOiBzZWxmLlBSLAogICAgICAgICAgICAgICAgInB3",
+"ZF9pZCI6IHB3ZF9pZCwgInN0b2tlbiI6IHN0b2tlbiwKICAgICAgICAgICAgICAgICJyZXNvbHV0aW9u",
+"IjogImxvdyxub3JtYWwsaGlnaCxzdXBlciwyayw0ayIsCiAgICAgICAgICAgICAgICAic3VwcG9ydHMi",
+"OiAiZm1wNCxtM3U4LGRvbGJ5X3Zpc2lvbiIsCiAgICAgICAgICAgIH0KICAgICAgICAgICAgdHJ5Ogog",
+"ICAgICAgICAgICAgICAgciA9IHNlbGYuc2Vzc2lvbi5nZXQoYmFzZSArICIvc2hhcmUvc2hhcmVwYWdl",
+"L3ZpZGVvL3ByZXZpZXciLAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgcGFyYW1z",
+"PXBhcmFtcywgaGVhZGVycz1oZWFkZXJzLCB0aW1lb3V0PTE1KQogICAgICAgICAgICAgICAgaWYgInRl",
+"eHQvaHRtbCIgaW4gci5oZWFkZXJzLmdldCgiQ29udGVudC1UeXBlIiwgIiIpLmxvd2VyKCk6CiAgICAg",
+"ICAgICAgICAgICAgICAgY29udGludWUKICAgICAgICAgICAgICAgIGQgPSByLmpzb24oKQogICAgICAg",
+"ICAgICAgICAgaWYgZC5nZXQoImNvZGUiKSAhPSAwOgogICAgICAgICAgICAgICAgICAgIGNvbnRpbnVl",
+"CiAgICAgICAgICAgICAgICBkYXRhID0gZC5nZXQoImRhdGEiKSBvciB7fQogICAgICAgICAgICAgICAg",
+"Zm9yIHYgaW4gc2VsZi5faXRlcl92aWRlb191cmxzKGRhdGEpOgogICAgICAgICAgICAgICAgICAgIGlm",
+"IGFueShoaW50IGluIHYgZm9yIGhpbnQgaW4gc2VsZi5DRE5fSElOVFMpOgogICAgICAgICAgICAgICAg",
+"ICAgICAgICBpZiAiLm0zdTgiIG5vdCBpbiB2Lmxvd2VyKCk6CiAgICAgICAgICAgICAgICAgICAgICAg",
+"ICAgICByZXR1cm4gdgogICAgICAgICAgICAgICAgICAgICAgICBpZiBub3QgZmFsbGJhY2tfbTN1ODoK",
+"ICAgICAgICAgICAgICAgICAgICAgICAgICAgIGZhbGxiYWNrX20zdTggPSB2CiAgICAgICAgICAgIGV4",
+"Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgIHJldHVybiBmYWxs",
+"YmFja19tM3U4CgogICAgZGVmIF93YXJtX3Nlc3Npb24oc2VsZiwgcHdkX2lkLCBzdG9rZW4pOgogICAg",
+"ICAgIG5hbWVzID0gc2V0KCkKICAgICAgICBjayA9IGdldGF0dHIoc2VsZi5zZXNzaW9uLCAiY29va2ll",
+"cyIsIE5vbmUpCiAgICAgICAgdHJ5OgogICAgICAgICAgICBpZiBpc2luc3RhbmNlKGNrLCBkaWN0KToK",
+"ICAgICAgICAgICAgICAgIG5hbWVzID0gc2V0KGNrLmtleXMoKSkKICAgICAgICAgICAgZWxzZToKICAg",
+"ICAgICAgICAgICAgIG5hbWVzID0ge2MubmFtZSBmb3IgYyBpbiBja30KICAgICAgICBleGNlcHQgRXhj",
+"ZXB0aW9uOgogICAgICAgICAgICBwYXNzCiAgICAgICAgaWYgIl9fcHVncyIgaW4gbmFtZXM6CiAgICAg",
+"ICAgICAgIHJldHVybgogICAgICAgIHRyeToKICAgICAgICAgICAgc2VsZi5fd2Fsayhwd2RfaWQsIHN0",
+"b2tlbiwgIjAiLCBbXSwgZGVwdGg9MCwgbGltaXQ9MSkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgog",
+"ICAgICAgICAgICBwYXNzCgogICAgZGVmIF9maWxlX2Rvd25sb2FkKHNlbGYsIHB3ZF9pZCwgc3Rva2Vu",
+"LCBmaWQsIGZpZF90b2tlbik6CiAgICAgICAgc2VsZi5fd2FybV9zZXNzaW9uKHB3ZF9pZCwgc3Rva2Vu",
+"KQogICAgICAgIGJvZHkgPSB7ImZpZHMiOiBbZmlkXSwgImZpZHNfdG9rZW4iOiBbZmlkX3Rva2VuXSwg",
+"InB3ZF9pZCI6IHB3ZF9pZCwgInN0b2tlbiI6IHN0b2tlbn0KICAgICAgICB1cmwgPSBmIntzZWxmLlBD",
+"X0FQSX0vZmlsZS9kb3dubG9hZD9wcj17c2VsZi5ETF9QUn0mZnI9cGMiCiAgICAgICAgdHJ5OgogICAg",
+"ICAgICAgICB0ZXh0ID0gc2VsZi5fcG9zdF9qc29uKHVybCwgYm9keSwgc2VsZi5faGVhZGVycygpKQog",
+"ICAgICAgICAgICBkYXRhID0ganNvbi5sb2Fkcyh0ZXh0KQogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246",
+"CiAgICAgICAgICAgIHJldHVybiB7fQogICAgICAgIGFyciA9IGRhdGEuZ2V0KCJkYXRhIikgb3IgW10K",
+"ICAgICAgICBpZiBub3QgYXJyOgogICAgICAgICAgICByZXR1cm4ge30KICAgICAgICBpdCA9IGFyclsw",
+"XQogICAgICAgIGRsID0gaXQuZ2V0KCJkb3dubG9hZF91cmwiLCAiIikgb3IgIiIKICAgICAgICBpZiBu",
+"b3QgZGw6CiAgICAgICAgICAgIHJldHVybiB7fQogICAgICAgIGggPSB7IlVzZXItQWdlbnQiOiBQQ19V",
+"QSwgIkFjY2VwdC1FbmNvZGluZyI6ICJpZGVudGl0eSIsICJSZWZlcmVyIjogc2VsZi5SRUZFUkVSLnJz",
+"dHJpcCgiLyIpfQogICAgICAgIGNrID0gc2VsZi5jb29raWVfaGVhZGVyKCkKICAgICAgICBpZiBjazoK",
+"ICAgICAgICAgICAgaFsiQ29va2llIl0gPSBjawogICAgICAgIHJldHVybiB7InVybCI6IGRsLCAic2l6",
+"ZSI6IGludChpdC5nZXQoInNpemUiKSBvciAwKSwKICAgICAgICAgICAgICAgICJuYW1lIjogaXQuZ2V0",
+"KCJmaWxlX25hbWUiLCAiIiksICJoZWFkZXJzIjogaH0KCiAgICBkZWYgZG93bmxvYWRfaW5mbyhzZWxm",
+"LCBwd2RfaWQsIGZpZCwgZmlkX3Rva2VuKToKICAgICAgICB0cnk6CiAgICAgICAgICAgIHN0b2tlbiA9",
+"IHNlbGYuX2dldF9zdG9rZW4ocHdkX2lkKSBvciAiIgogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAg",
+"ICAgICAgICAgIHN0b2tlbiA9ICIiCiAgICAgICAgaWYgbm90IHN0b2tlbjoKICAgICAgICAgICAgcmV0",
+"dXJuIHt9CiAgICAgICAgaWYgc2VsZi5jb29raWU6CiAgICAgICAgICAgIHJlcyA9IHNlbGYuX2ZpbGVf",
+"ZG93bmxvYWQocHdkX2lkLCBzdG9rZW4sIGZpZCwgZmlkX3Rva2VuKQogICAgICAgICAgICBpZiByZXMu",
+"Z2V0KCJ1cmwiKToKICAgICAgICAgICAgICAgIHJldHVybiByZXMKICAgICAgICBkbCA9IHNlbGYuX3Jp",
+"Y2hfcHJldmlldyhwd2RfaWQsIHN0b2tlbiwgZmlkLCBmaWRfdG9rZW4pCiAgICAgICAgaWYgbm90IGRs",
+"OgogICAgICAgICAgICBkbCA9IHNlbGYuX3ZpZGVvX3ByZXZpZXcocHdkX2lkLCBzdG9rZW4sIGZpZCwg",
+"ZmlkX3Rva2VuKQogICAgICAgIGlmIGRsOgogICAgICAgICAgICByZXR1cm4geyJ1cmwiOiBkbCwgInNp",
+"emUiOiAwLCAibmFtZSI6ICIiLCAiaGVhZGVycyI6IHNlbGYuX2Nkbl9jbGVhbl9oZWFkZXJzKCl9CiAg",
+"ICAgICAgaWYgbm90IHNlbGYuY29va2llOgogICAgICAgICAgICByZXR1cm4gc2VsZi5fZmlsZV9kb3du",
+"bG9hZChwd2RfaWQsIHN0b2tlbiwgZmlkLCBmaWRfdG9rZW4pCiAgICAgICAgcmV0dXJuIHt9CgogICAg",
+"ZGVmIGRvd25sb2FkX3VybF9hbm9uKHNlbGYsIHB3ZF9pZCwgZmlkLCBmaWRfdG9rZW4pOgogICAgICAg",
+"IHJldHVybiBzZWxmLmRvd25sb2FkX2luZm8ocHdkX2lkLCBmaWQsIGZpZF90b2tlbikuZ2V0KCJ1cmwi",
+"LCAiIikgb3IgIiIKCiAgICBkZWYgcGxheV9hbm9ueW1vdXMoc2VsZiwgcHdkX2lkLCBmaWQsIGZpZF90",
+"b2tlbik6CiAgICAgICAgaW5mbyA9IHNlbGYuZG93bmxvYWRfaW5mbyhwd2RfaWQsIGZpZCwgZmlkX3Rv",
+"a2VuKQogICAgICAgIGRsID0gaW5mby5nZXQoInVybCIsICIiKSBvciAiIgogICAgICAgIGlmIG5vdCBk",
+"bDoKICAgICAgICAgICAgcmV0dXJuIHsicGFyc2UiOiAwLCAidXJsIjogIiIsICJoZWFkZXIiOiBzZWxm",
+"Ll9oZWFkZXJzKCl9CiAgICAgICAgcmV0dXJuIHsicGFyc2UiOiAwLCAidXJsIjogZGwsICJoZWFkZXIi",
+"OiBpbmZvLmdldCgiaGVhZGVycyIpIG9yIHNlbGYuX2Nkbl9jbGVhbl9oZWFkZXJzKCl9CgogICAgZGVm",
+"IHN0cmVhbV9hbGl2ZShzZWxmLCBkbCwgdGltZW91dD02LCBoZWFkZXJzPU5vbmUpOgogICAgICAgIGlm",
+"IG5vdCBkbDoKICAgICAgICAgICAgcmV0dXJuIEZhbHNlCiAgICAgICAgaCA9IGRpY3QoaGVhZGVycyBv",
+"ciBzZWxmLl9jZG5fY2xlYW5faGVhZGVycygpKQogICAgICAgIGhbIlJhbmdlIl0gPSAiYnl0ZXM9MC0w",
+"IgogICAgICAgIHRyeToKICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgciA9IHJlcXVlc3Rz",
+"LmdldChkbCwgaGVhZGVycz1oLCBzdHJlYW09VHJ1ZSwgdGltZW91dD10aW1lb3V0KQogICAgICAgICAg",
+"ICBleGNlcHQgVHlwZUVycm9yOgogICAgICAgICAgICAgICAgciA9IHJlcXVlc3RzLmdldChkbCwgaGVh",
+"ZGVycz1oLCB0aW1lb3V0PXRpbWVvdXQpCiAgICAgICAgICAgIG9rID0gci5zdGF0dXNfY29kZSBpbiAo",
+"MjAwLCAyMDYpCiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIHIuY2xvc2UoKQogICAgICAg",
+"ICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgcGFzcwogICAgICAgICAgICByZXR1",
+"cm4gb2sKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICByZXR1cm4gRmFsc2UKCgpj",
+"bGFzcyBVQ0RyaXZlKFF1YXJrRHJpdmUpOgogICAgTkFNRSA9ICJVQyIKICAgIFBDX0FQSSA9ICJodHRw",
+"czovL3BjLWFwaS51Yy5jbi8xL2Nsb3VkZHJpdmUiCiAgICBSSUNIX1BSRVZJRVdfVVJMUyA9IFsKICAg",
+"ICAgICAoImh0dHBzOi8vcGMtYXBpLnVjLmNuLzEvY2xvdWRkcml2ZS9zaGFyZS9zaGFyZXBhZ2Uvcmlj",
+"aF90ZXh0L3ByZXZpZXciLCAiaHR0cHM6Ly9kcml2ZS51Yy5jbiIpLAogICAgICAgICgiaHR0cHM6Ly9k",
+"cml2ZS51Yy5jbi8xL2Nsb3VkZHJpdmUvc2hhcmUvc2hhcmVwYWdlL3JpY2hfdGV4dC9wcmV2aWV3Iiwg",
+"Imh0dHBzOi8vZHJpdmUudWMuY24iKSwKICAgIF0KICAgIFZJREVPX0FUVEVNUFRTID0gWwogICAgICAg",
+"ICgiaHR0cHM6Ly9wYy1hcGkudWMuY24vMS9jbG91ZGRyaXZlIiwgImg1IiwgImh0dHBzOi8vZHJpdmUu",
+"dWMuY24iKSwKICAgICAgICAoImh0dHBzOi8vcGMtYXBpLnVjLmNuLzEvY2xvdWRkcml2ZSIsICJwYyIs",
+"ICJodHRwczovL2RyaXZlLnVjLmNuIiksCiAgICAgICAgKCJodHRwczovL2RyaXZlLnVjLmNuLzEvY2xv",
+"dWRkcml2ZSIsICJoNSIsICJodHRwczovL2RyaXZlLnVjLmNuIiksCiAgICBdCiAgICBTSEFSRV9SRSA9",
+"IHJlLmNvbXBpbGUociJodHRwcz86Ly9kcml2ZVwudWNcLmNuL3MvKFswLTlhLXpBLVpdKykiKQogICAg",
+"U0hBUkVfQkFTRSA9ICJodHRwczovL2RyaXZlLnVjLmNuL3MvIgogICAgUkVGRVJFUiA9ICJodHRwczov",
+"L2RyaXZlLnVjLmNuLyIKICAgIFBSID0gIlVDQnJvd3NlciIKICAgIERMX1BSID0gIlVDQnJvd3NlciIK",
+"ICAgIENETl9ISU5UUyA9ICgiZHJpdmUudWMuY24iLCAidWMuY24iLCAiZGwtYy0iLCAicXVhcmsuY24i",
+"KQoKCl9MU1BfVEwgPSB0aHJlYWRpbmcubG9jYWwoKQoKCmNsYXNzIExvY2FsU3RyZWFtUHJveHk6CiAg",
+"ICBfaW5zdCA9IE5vbmUKICAgIF90bHNfY3R4ID0gTm9uZQogICAgX3Rsc19sb2NrID0gdGhyZWFkaW5n",
+"LkxvY2soKQoKICAgIEBjbGFzc21ldGhvZAogICAgZGVmIGluc3RhbmNlKGNscyk6CiAgICAgICAgaWYg",
+"Y2xzLl9pbnN0IGlzIE5vbmU6CiAgICAgICAgICAgIGNscy5faW5zdCA9IGNscygpCiAgICAgICAgcmV0",
+"dXJuIGNscy5faW5zdAoKICAgIGRlZiBfX2luaXRfXyhzZWxmKToKICAgICAgICBzZWxmLl9zcnYgPSBO",
+"b25lCiAgICAgICAgc2VsZi5fcG9ydCA9IDAKICAgICAgICBzZWxmLl9pdGVtcyA9IHt9CiAgICAgICAg",
+"c2VsZi5fc2VxID0gMAogICAgICAgIHNlbGYuX2xvY2sgPSB0aHJlYWRpbmcuTG9jaygpCiAgICAgICAg",
+"c2VsZi50aHJlYWQgPSAxNgogICAgICAgIHNlbGYuYmxvY2sgPSA1MTIgPDwgMTAKICAgICAgICBzZWxm",
+"LnByZWxvYWQgPSA0IDw8IDIwCiAgICAgICAgc2VsZi5jYWNoZV9tYXggPSAxNiA8PCAyMAogICAgICAg",
+"IHNlbGYuX3Bvb2wgPSBUaHJlYWRQb29sRXhlY3V0b3IobWF4X3dvcmtlcnM9NDApCiAgICAgICAgc2Vs",
+"Zi5fd2FybV9wb29sID0gVGhyZWFkUG9vbEV4ZWN1dG9yKG1heF93b3JrZXJzPTgpCgogICAgZGVmIF9l",
+"bnN1cmVfc2VydmVyKHNlbGYpOgogICAgICAgIGlmIHNlbGYuX3NydiBpcyBub3QgTm9uZToKICAgICAg",
+"ICAgICAgcmV0dXJuIFRydWUKICAgICAgICB0cnk6CiAgICAgICAgICAgIGltcG9ydCBodHRwLnNlcnZl",
+"ciBhcyBfaHMKICAgICAgICAgICAgaW1wb3J0IHNvY2tldHNlcnZlciBhcyBfc3MKICAgICAgICAgICAg",
+"b3V0ZXIgPSBzZWxmCgogICAgICAgICAgICBjbGFzcyBfSGFuZGxlcihfaHMuQmFzZUhUVFBSZXF1ZXN0",
+"SGFuZGxlcik6CiAgICAgICAgICAgICAgICBwcm90b2NvbF92ZXJzaW9uID0gIkhUVFAvMS4xIgogICAg",
+"ICAgICAgICAgICAgdGltZW91dCA9IDMwCgogICAgICAgICAgICAgICAgZGVmIGxvZ19tZXNzYWdlKHNl",
+"bGYsICphKToKICAgICAgICAgICAgICAgICAgICBwYXNzCgogICAgICAgICAgICAgICAgZGVmIGRvX0hF",
+"QUQoc2VsZik6CiAgICAgICAgICAgICAgICAgICAgc2VsZi5kb19HRVQoKQoKICAgICAgICAgICAgICAg",
+"IGRlZiBkb19HRVQoc2VsZik6CiAgICAgICAgICAgICAgICAgICAgb3V0ZXIuX2hhbmRsZShzZWxmKQoK",
+"ICAgICAgICAgICAgY2xhc3MgX1NlcnZlcihfc3MuVGhyZWFkaW5nTWl4SW4sIF9ocy5IVFRQU2VydmVy",
+"KToKICAgICAgICAgICAgICAgIGRhZW1vbl90aHJlYWRzID0gVHJ1ZQogICAgICAgICAgICAgICAgYWxs",
+"b3dfcmV1c2VfYWRkcmVzcyA9IFRydWUKCiAgICAgICAgICAgICAgICBkZWYgaGFuZGxlX2Vycm9yKHNl",
+"bGYsIHJlcXVlc3QsIGNsaWVudF9hZGRyZXNzKToKICAgICAgICAgICAgICAgICAgICBwYXNzCgogICAg",
+"ICAgICAgICBzZWxmLl9zcnYgPSBfU2VydmVyKCgiMTI3LjAuMC4xIiwgMCksIF9IYW5kbGVyKQogICAg",
+"ICAgICAgICBzZWxmLl9wb3J0ID0gc2VsZi5fc3J2LnNlcnZlcl9hZGRyZXNzWzFdCiAgICAgICAgICAg",
+"IHRocmVhZGluZy5UaHJlYWQodGFyZ2V0PXNlbGYuX3Nydi5zZXJ2ZV9mb3JldmVyLAogICAgICAgICAg",
+"ICAgICAgICAgICAgICAgICAgIGt3YXJncz17InBvbGxfaW50ZXJ2YWwiOiAwLjN9LCBkYWVtb249VHJ1",
+"ZSkuc3RhcnQoKQogICAgICAgICAgICByZXR1cm4gVHJ1ZQogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246",
+"CiAgICAgICAgICAgIHNlbGYuX3NydiA9IE5vbmUKICAgICAgICAgICAgcmV0dXJuIEZhbHNlCgogICAg",
+"ZGVmIGJhc2VfdXJsKHNlbGYpOgogICAgICAgIHJldHVybiAiaHR0cDovLzEyNy4wLjAuMTolZCIgJSBz",
+"ZWxmLl9wb3J0CgogICAgZGVmIHJlZ2lzdGVyKHNlbGYsIHVybCwgaGVhZGVycz1Ob25lLCBzaXplPTAs",
+"IHJlZnJlc2g9Tm9uZSk6CiAgICAgICAgaWYgbm90IHVybCBvciBub3Qgc2VsZi5fZW5zdXJlX3NlcnZl",
+"cigpOgogICAgICAgICAgICByZXR1cm4gIiIKICAgICAgICBpdCA9IHsidXJsIjogdXJsLCAiaGVhZGVy",
+"cyI6IGRpY3QoaGVhZGVycyBvciB7fSksICJzaXplIjogaW50KHNpemUgb3IgMCksCiAgICAgICAgICAg",
+"ICAgInJlZnJlc2giOiByZWZyZXNoLCAiY2FjaGUiOiB7fSwgImNvcmRlciI6IFtdLCAiY3NpemUiOiAw",
+"LCAiYnVzeSI6IHt9LAogICAgICAgICAgICAgICJfY2xvY2siOiB0aHJlYWRpbmcuTG9jaygpfQogICAg",
+"ICAgIHdpdGggc2VsZi5fbG9jazoKICAgICAgICAgICAgc2VsZi5fc2VxICs9IDEKICAgICAgICAgICAg",
+"c2lkID0gIiUwOHgiICUgKChzZWxmLl9zZXEgKiAyNjU0NDM1NzYxKSAmIDB4RkZGRkZGRkYpCiAgICAg",
+"ICAgICAgIHNlbGYuX2l0ZW1zW3NpZF0gPSBpdAogICAgICAgICAgICBpZiBsZW4oc2VsZi5faXRlbXMp",
+"ID4gOTY6CiAgICAgICAgICAgICAgICBmb3IgayBpbiBsaXN0KHNlbGYuX2l0ZW1zLmtleXMoKSlbOjQ4",
+"XToKICAgICAgICAgICAgICAgICAgICBzZWxmLl9pdGVtcy5wb3AoaywgTm9uZSkKICAgICAgICBzZWxm",
+"Ll9zdGFydF93YXJtKGl0KQogICAgICAgIHJldHVybiBzaWQKCiAgICBAc3RhdGljbWV0aG9kCiAgICBk",
+"ZWYgX3RscygpOgogICAgICAgIGlmIExvY2FsU3RyZWFtUHJveHkuX3Rsc19jdHggaXMgTm9uZToKICAg",
+"ICAgICAgICAgd2l0aCBMb2NhbFN0cmVhbVByb3h5Ll90bHNfbG9jazoKICAgICAgICAgICAgICAgIGlm",
+"IExvY2FsU3RyZWFtUHJveHkuX3Rsc19jdHggaXMgTm9uZToKICAgICAgICAgICAgICAgICAgICB0cnk6",
+"CiAgICAgICAgICAgICAgICAgICAgICAgIExvY2FsU3RyZWFtUHJveHkuX3Rsc19jdHggPSBfbHNwX3Nz",
+"bC5fY3JlYXRlX3VudmVyaWZpZWRfY29udGV4dCgpCiAgICAgICAgICAgICAgICAgICAgZXhjZXB0IEV4",
+"Y2VwdGlvbjoKICAgICAgICAgICAgICAgICAgICAgICAgY3R4ID0gX2xzcF9zc2wuY3JlYXRlX2RlZmF1",
+"bHRfY29udGV4dCgpCiAgICAgICAgICAgICAgICAgICAgICAgIGN0eC5jaGVja19ob3N0bmFtZSA9IEZh",
+"bHNlCiAgICAgICAgICAgICAgICAgICAgICAgIGN0eC52ZXJpZnlfbW9kZSA9IF9sc3Bfc3NsLkNFUlRf",
+"Tk9ORQogICAgICAgICAgICAgICAgICAgICAgICBMb2NhbFN0cmVhbVByb3h5Ll90bHNfY3R4ID0gY3R4",
+"CiAgICAgICAgcmV0dXJuIExvY2FsU3RyZWFtUHJveHkuX3Rsc19jdHgKCiAgICBAc3RhdGljbWV0aG9k",
+"CiAgICBkZWYgX3NwbGl0KHVybCk6CiAgICAgICAgdSA9IF9sc3BfdXJsc3BsaXQodXJsKQogICAgICAg",
+"IHNjaGVtZSA9ICh1LnNjaGVtZSBvciAiaHR0cHMiKS5sb3dlcigpCiAgICAgICAgaG9zdCA9IHUuaG9z",
+"dG5hbWUgb3IgIiIKICAgICAgICBwb3J0ID0gdS5wb3J0IG9yICg0NDMgaWYgc2NoZW1lID09ICJodHRw",
+"cyIgZWxzZSA4MCkKICAgICAgICBwYXRoID0gdS5wYXRoIG9yICIvIgogICAgICAgIGlmIHUucXVlcnk6",
+"CiAgICAgICAgICAgIHBhdGggKz0gIj8iICsgdS5xdWVyeQogICAgICAgIHJldHVybiBzY2hlbWUsIGhv",
+"c3QsIHBvcnQsIHBhdGgKCiAgICBkZWYgX2Nvbm4oc2VsZiwgdXJsKToKICAgICAgICBzY2hlbWUsIGhv",
+"c3QsIHBvcnQsIF9wID0gc2VsZi5fc3BsaXQodXJsKQogICAgICAgIGtleSA9IChzY2hlbWUsIGhvc3Qs",
+"IHBvcnQpCiAgICAgICAgYyA9IGdldGF0dHIoX0xTUF9UTCwgImMiLCBOb25lKQogICAgICAgIGlmIGMg",
+"aXMgbm90IE5vbmUgYW5kIGdldGF0dHIoX0xTUF9UTCwgImsiLCBOb25lKSA9PSBrZXk6CiAgICAgICAg",
+"ICAgIHJldHVybiBjCiAgICAgICAgaWYgYyBpcyBub3QgTm9uZToKICAgICAgICAgICAgdHJ5OgogICAg",
+"ICAgICAgICAgICAgYy5jbG9zZSgpCiAgICAgICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAg",
+"ICAgICAgICBwYXNzCiAgICAgICAgaWYgc2NoZW1lID09ICJodHRwcyI6CiAgICAgICAgICAgIGMgPSBf",
+"bHNwX2h0dHAuSFRUUFNDb25uZWN0aW9uKGhvc3QsIHBvcnQsIHRpbWVvdXQ9MzAsIGNvbnRleHQ9c2Vs",
+"Zi5fdGxzKCkpCiAgICAgICAgZWxzZToKICAgICAgICAgICAgYyA9IF9sc3BfaHR0cC5IVFRQQ29ubmVj",
+"dGlvbihob3N0LCBwb3J0LCB0aW1lb3V0PTMwKQogICAgICAgIF9MU1BfVEwuYyA9IGMKICAgICAgICBf",
+"TFNQX1RMLmsgPSBrZXkKICAgICAgICByZXR1cm4gYwoKICAgIEBzdGF0aWNtZXRob2QKICAgIGRlZiBf",
+"ZHJvcCgpOgogICAgICAgIGMgPSBnZXRhdHRyKF9MU1BfVEwsICJjIiwgTm9uZSkKICAgICAgICBpZiBj",
+"IGlzIG5vdCBOb25lOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBjLmNsb3NlKCkKICAg",
+"ICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAgIHBhc3MKICAgICAgICBfTFNQ",
+"X1RMLmMgPSBOb25lCiAgICAgICAgX0xTUF9UTC5rID0gTm9uZQoKICAgIGRlZiBfbWF5YmVfcmVmcmVz",
+"aChzZWxmLCBpdCk6CiAgICAgICAgaWYgbm90IGl0LmdldCgicmVmcmVzaCIpOgogICAgICAgICAgICBy",
+"ZXR1cm4gRmFsc2UKICAgICAgICBsb2NrID0gaXQuc2V0ZGVmYXVsdCgiX3Jsb2NrIiwgdGhyZWFkaW5n",
+"LkxvY2soKSkKICAgICAgICB3aXRoIGxvY2s6CiAgICAgICAgICAgIGlmIHRpbWUudGltZSgpIC0gaXQu",
+"Z2V0KCJfcmVmcmVzaGVkX2F0IiwgMCkgPCAxNToKICAgICAgICAgICAgICAgIHJldHVybiBib29sKGl0",
+"LmdldCgidXJsIikpCiAgICAgICAgICAgIGl0WyJfcmVmcmVzaGVkX2F0Il0gPSB0aW1lLnRpbWUoKQog",
+"ICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICB1cmwsIGhlYWRlcnMgPSBpdFsicmVmcmVzaCJd",
+"KCkgb3IgKCIiLCB7fSkKICAgICAgICAgICAgICAgIGlmIHVybDoKICAgICAgICAgICAgICAgICAgICBp",
+"dFsidXJsIl0gPSB1cmwKICAgICAgICAgICAgICAgICAgICBpdFsiaGVhZGVycyJdID0gZGljdChoZWFk",
+"ZXJzIG9yIHt9KQogICAgICAgICAgICAgICAgICAgIHJldHVybiBUcnVlCiAgICAgICAgICAgIGV4Y2Vw",
+"dCBFeGNlcHRpb246CiAgICAgICAgICAgICAgICBwYXNzCiAgICAgICAgICAgIHJldHVybiBGYWxzZQoK",
+"ICAgIGRlZiBfZmV0Y2hfYmxvY2soc2VsZiwgaXQsIHN0YXJ0LCBlbmQpOgogICAgICAgIHNoID0gaW50",
+"KGl0LmdldCgic2hpZnQiKSBvciAwKQogICAgICAgIHdhbnQgPSBlbmQgLSBzdGFydCArIDEKICAgICAg",
+"ICBpZiB3YW50IDw9IDA6CiAgICAgICAgICAgIHJldHVybiBiIiIKICAgICAgICBmb3IgYXR0ZW1wdCBp",
+"biByYW5nZSgzKToKICAgICAgICAgICAgdXJsID0gaXQuZ2V0KCJ1cmwiKSBvciAiIgogICAgICAgICAg",
+"ICBpZiBub3QgdXJsOgogICAgICAgICAgICAgICAgcmV0dXJuIGIiIgogICAgICAgICAgICBoID0gZGlj",
+"dChpdC5nZXQoImhlYWRlcnMiKSBvciB7fSkKICAgICAgICAgICAgaFsiUmFuZ2UiXSA9ICJieXRlcz0l",
+"ZC0lZCIgJSAoc3RhcnQgKyBzaCwgZW5kICsgc2gpCiAgICAgICAgICAgIGhbIkFjY2VwdC1FbmNvZGlu",
+"ZyJdID0gImlkZW50aXR5IgogICAgICAgICAgICBoLnNldGRlZmF1bHQoIlVzZXItQWdlbnQiLCAiTW96",
+"aWxsYS81LjAiKQogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBfc2NoZW1lLCBfaG9zdCwg",
+"X3BvcnQsIHBhdGggPSBzZWxmLl9zcGxpdCh1cmwpCiAgICAgICAgICAgICAgICBjID0gc2VsZi5fY29u",
+"bih1cmwpCiAgICAgICAgICAgICAgICBjLnJlcXVlc3QoIkdFVCIsIHBhdGgsIGhlYWRlcnM9aCkKICAg",
+"ICAgICAgICAgICAgIHIgPSBjLmdldHJlc3BvbnNlKCkKICAgICAgICAgICAgICAgIGlmIHIuc3RhdHVz",
+"IG5vdCBpbiAoMjAwLCAyMDYpOgogICAgICAgICAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAg",
+"ICAgICAgICAgci5yZWFkKDgxOTIpCiAgICAgICAgICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoK",
+"ICAgICAgICAgICAgICAgICAgICAgICAgcGFzcwogICAgICAgICAgICAgICAgICAgIHNlbGYuX2Ryb3Ao",
+"KQogICAgICAgICAgICAgICAgICAgIGlmIHNlbGYuX21heWJlX3JlZnJlc2goaXQpOgogICAgICAgICAg",
+"ICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICAgICAgICAgIHJldHVybiBiIiIKICAgICAg",
+"ICAgICAgICAgIGJ1ZiwgZ290ID0gW10sIDAKICAgICAgICAgICAgICAgIHdoaWxlIGdvdCA8IHdhbnQ6",
+"CiAgICAgICAgICAgICAgICAgICAgZCA9IHIucmVhZChtaW4oMTMxMDcyLCB3YW50IC0gZ290KSkKICAg",
+"ICAgICAgICAgICAgICAgICBpZiBub3QgZDoKICAgICAgICAgICAgICAgICAgICAgICAgYnJlYWsKICAg",
+"ICAgICAgICAgICAgICAgICBidWYuYXBwZW5kKGQpCiAgICAgICAgICAgICAgICAgICAgZ290ICs9IGxl",
+"bihkKQogICAgICAgICAgICAgICAgaWYgci5zdGF0dXMgPT0gMjAwOgogICAgICAgICAgICAgICAgICAg",
+"ICMg5LiK5ri45b+955WlIFJhbmdlIOi/lOWbnuWFqOmHj+a1geaXtuS4u+WKqOaWreW8gOi/nuaOpe+8",
+"jOmBv+WFjeaui+eVmeaVsOaNruaxoeafk+mVv+i/nuaOpeWkjeeUqAogICAgICAgICAgICAgICAgICAg",
+"IHNlbGYuX2Ryb3AoKQogICAgICAgICAgICAgICAgaWYgZ290ID49IHdhbnQ6CiAgICAgICAgICAgICAg",
+"ICAgICAgcmV0dXJuIGIiIi5qb2luKGJ1ZilbOndhbnRdCiAgICAgICAgICAgICAgICBzZWxmLl9kcm9w",
+"KCkKICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAgIHNlbGYuX2Ryb3Ao",
+"KQogICAgICAgICAgICAgICAgaWYgYXR0ZW1wdCA8IDIgYW5kIHNlbGYuX21heWJlX3JlZnJlc2goaXQp",
+"OgogICAgICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgcmV0dXJuIGIiIgoKICAgIGRlZiBf",
+"dG90YWxfc2l6ZShzZWxmLCBpdCk6CiAgICAgICAgaWYgaXQuZ2V0KCJzaXplIik6CiAgICAgICAgICAg",
+"IHJldHVybiBpdFsic2l6ZSJdCiAgICAgICAgbG9jayA9IGl0LnNldGRlZmF1bHQoIl9zbG9jayIsIHRo",
+"cmVhZGluZy5Mb2NrKCkpCiAgICAgICAgd2l0aCBsb2NrOgogICAgICAgICAgICBpZiBpdC5nZXQoInNp",
+"emUiKToKICAgICAgICAgICAgICAgIHJldHVybiBpdFsic2l6ZSJdCiAgICAgICAgICAgIHNoID0gaW50",
+"KGl0LmdldCgic2hpZnQiKSBvciAwKQogICAgICAgICAgICB1cmwgPSBpdC5nZXQoInVybCIpIG9yICIi",
+"CiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIGggPSBkaWN0KGl0LmdldCgiaGVhZGVycyIp",
+"IG9yIHt9KQogICAgICAgICAgICAgICAgaFsiUmFuZ2UiXSA9ICJieXRlcz0lZC0lZCIgJSAoc2gsIHNo",
+"KQogICAgICAgICAgICAgICAgaFsiQWNjZXB0LUVuY29kaW5nIl0gPSAiaWRlbnRpdHkiCiAgICAgICAg",
+"ICAgICAgICBoLnNldGRlZmF1bHQoIlVzZXItQWdlbnQiLCAiTW96aWxsYS81LjAiKQogICAgICAgICAg",
+"ICAgICAgX3NjaGVtZSwgX2hvc3QsIF9wb3J0LCBwYXRoID0gc2VsZi5fc3BsaXQodXJsKQogICAgICAg",
+"ICAgICAgICAgYyA9IHNlbGYuX2Nvbm4odXJsKQogICAgICAgICAgICAgICAgYy5yZXF1ZXN0KCJHRVQi",
+"LCBwYXRoLCBoZWFkZXJzPWgpCiAgICAgICAgICAgICAgICByID0gYy5nZXRyZXNwb25zZSgpCiAgICAg",
+"ICAgICAgICAgICBtID0gcmUuc2VhcmNoKHIiLyhcZCspXHMqJCIsIHIuZ2V0aGVhZGVyKCJDb250ZW50",
+"LVJhbmdlIikgb3IgIiIpCiAgICAgICAgICAgICAgICBpZiBtOgogICAgICAgICAgICAgICAgICAgIGl0",
+"WyJzaXplIl0gPSBpbnQobS5ncm91cCgxKSkKICAgICAgICAgICAgICAgIGN0ID0gci5nZXRoZWFkZXIo",
+"IkNvbnRlbnQtVHlwZSIpCiAgICAgICAgICAgICAgICBpZiBjdDoKICAgICAgICAgICAgICAgICAgICBp",
+"dFsiY3R5cGUiXSA9IGN0CiAgICAgICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAgICAgci5y",
+"ZWFkKDQwOTYpCiAgICAgICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAg",
+"ICAgIHBhc3MKICAgICAgICAgICAgICAgIHNlbGYuX2Ryb3AoKQogICAgICAgICAgICBleGNlcHQgRXhj",
+"ZXB0aW9uOgogICAgICAgICAgICAgICAgc2VsZi5fZHJvcCgpCiAgICAgICAgcmV0dXJuIGl0LmdldCgi",
+"c2l6ZSIpIG9yIDAKCiAgICBAc3RhdGljbWV0aG9kCiAgICBkZWYgX3BhcnNlX3JhbmdlKGhkciwgdG90",
+"YWwpOgogICAgICAgIHN0YXJ0LCBlbmQgPSAwLCAodG90YWwgLSAxIGlmIHRvdGFsIGVsc2UgMCkKICAg",
+"ICAgICBpZiBoZHI6CiAgICAgICAgICAgIG0gPSByZS5zZWFyY2gociJieXRlcz0oXGQqKS0oXGQqKSIs",
+"IGhkcikKICAgICAgICAgICAgaWYgbToKICAgICAgICAgICAgICAgIHMsIGUgPSBtLmdyb3VwKDEpLCBt",
+"Lmdyb3VwKDIpCiAgICAgICAgICAgICAgICBpZiBzID09ICIiIGFuZCBlOgogICAgICAgICAgICAgICAg",
+"ICAgIG4gPSBpbnQoZSkKICAgICAgICAgICAgICAgICAgICBzdGFydCA9IG1heCgwLCB0b3RhbCAtIG4p",
+"CiAgICAgICAgICAgICAgICAgICAgZW5kID0gdG90YWwgLSAxCiAgICAgICAgICAgICAgICBlbHNlOgog",
+"ICAgICAgICAgICAgICAgICAgIHN0YXJ0ID0gaW50KHMgb3IgMCkKICAgICAgICAgICAgICAgICAgICBl",
+"bmQgPSBpbnQoZSkgaWYgZSBlbHNlICh0b3RhbCAtIDEgaWYgdG90YWwgZWxzZSBzdGFydCkKICAgICAg",
+"ICBpZiB0b3RhbCBhbmQgZW5kID49IHRvdGFsOgogICAgICAgICAgICBlbmQgPSB0b3RhbCAtIDEKICAg",
+"ICAgICBpZiBlbmQgPCBzdGFydDoKICAgICAgICAgICAgZW5kID0gc3RhcnQKICAgICAgICByZXR1cm4g",
+"c3RhcnQsIGVuZAoKICAgIGRlZiBfc25pZmYoc2VsZiwgaXQpOgogICAgICAgIGxvY2sgPSBpdC5zZXRk",
+"ZWZhdWx0KCJfc2xvY2siLCB0aHJlYWRpbmcuTG9jaygpKQogICAgICAgIHdpdGggbG9jazoKICAgICAg",
+"ICAgICAgaWYgIl9zbmlmZmVkIiBpbiBpdDoKICAgICAgICAgICAgICAgIHJldHVybgogICAgICAgICAg",
+"ICBpdFsiX3NuaWZmZWQiXSA9IFRydWUKICAgICAgICAgICAgaGVhZCA9IGIiIgogICAgICAgICAgICB0",
+"cnk6CiAgICAgICAgICAgICAgICBoZWFkID0gc2VsZi5fZmV0Y2hfcmFuZ2UoaXQsIDAsIDUxMSkgb3Ig",
+"YiIiCiAgICAgICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgICAgICBwYXNzCiAgICAg",
+"ICAgICAgIGl0WyJzaGlmdCJdLCBpdFsiY3R5cGUiXSA9IHNlbGYuX3NuaWZmX2hlYWQoaGVhZCwgaXQu",
+"Z2V0KCJ1cmwiKSBvciAiIikKCiAgICBAc3RhdGljbWV0aG9kCiAgICBkZWYgX3NuaWZmX2hlYWQoaGVh",
+"ZCwgdXJsKToKICAgICAgICBzaGlmdCwgY3R5cGUgPSAwLCAiIgogICAgICAgIGlmIGhlYWQ6CiAgICAg",
+"ICAgICAgIGkgPSBoZWFkLmZpbmQoYiJceDFhXHg0NVx4ZGZceGEzIiwgMCwgNDgpCiAgICAgICAgICAg",
+"IGogPSBoZWFkLmZpbmQoYiJmdHlwIiwgMCwgNDgpCiAgICAgICAgICAgIGlmIGogPj0gNCBhbmQgbm90",
+"ICg4IDw9IGludC5mcm9tX2J5dGVzKGhlYWRbaiAtIDQ6al0sICJiaWciKSA8PSA2NCk6CiAgICAgICAg",
+"ICAgICAgICBqID0gLTEKICAgICAgICAgICAgaWYgaSA+PSAwIGFuZCAoaiA8IDQgb3IgaSA8PSBqIC0g",
+"NCk6CiAgICAgICAgICAgICAgICBzaGlmdCwgY3R5cGUgPSBpLCAidmlkZW8veC1tYXRyb3NrYSIKICAg",
+"ICAgICAgICAgZWxpZiBqID49IDQ6CiAgICAgICAgICAgICAgICBzaGlmdCA9IGogLSA0CiAgICAgICAg",
+"ICAgICAgICBjdHlwZSA9ICJ2aWRlby9xdWlja3RpbWUiIGlmIGhlYWRbaiArIDQ6aiArIDZdID09IGIi",
+"cXQiIGVsc2UgInZpZGVvL21wNCIKICAgICAgICAgICAgZWxpZiBoZWFkWzozXSA9PSBiIkZMViI6CiAg",
+"ICAgICAgICAgICAgICBjdHlwZSA9ICJ2aWRlby94LWZsdiIKICAgICAgICAgICAgZWxpZiBsZW4oaGVh",
+"ZCkgPj0gMzc3IGFuZCBoZWFkWzBdID09IDB4NDcgYW5kIGhlYWRbMTg4XSA9PSAweDQ3IGFuZCBoZWFk",
+"WzM3Nl0gPT0gMHg0NzoKICAgICAgICAgICAgICAgIGN0eXBlID0gInZpZGVvL21wMnQiCiAgICAgICAg",
+"ICAgIGVsaWYgaGVhZFs6M10gPT0gYiJJRDMiIG9yIGhlYWRbOjJdIGluIChiIlx4ZmZceGZiIiwgYiJc",
+"eGZmXHhmMyIsIGIiXHhmZlx4ZjIiKToKICAgICAgICAgICAgICAgIGN0eXBlID0gImF1ZGlvL21wZWci",
+"CiAgICAgICAgaWYgbm90IGN0eXBlOgogICAgICAgICAgICBjdHlwZSA9IExvY2FsU3RyZWFtUHJveHku",
+"X2V4dF9taW1lKHVybCkKICAgICAgICByZXR1cm4gc2hpZnQsIGN0eXBlCgogICAgQHN0YXRpY21ldGhv",
+"ZAogICAgZGVmIF9leHRfbWltZSh1cmwpOgogICAgICAgIGV4dCA9IG9zLnBhdGguc3BsaXRleHQoKHVy",
+"bCBvciAiIikuc3BsaXQoIj8iKVswXS5sb3dlcigpKVsxXQogICAgICAgIHJldHVybiB7Ii5tcDQiOiAi",
+"dmlkZW8vbXA0IiwgIi5ta3YiOiAidmlkZW8veC1tYXRyb3NrYSIsICIuZmx2IjogInZpZGVvL3gtZmx2",
+"IiwKICAgICAgICAgICAgICAgICIudHMiOiAidmlkZW8vbXAydCIsICIubTN1OCI6ICJhcHBsaWNhdGlv",
+"bi92bmQuYXBwbGUubXBlZ3VybCIsCiAgICAgICAgICAgICAgICAiLmF2aSI6ICJ2aWRlby94LW1zdmlk",
+"ZW8iLCAiLm1vdiI6ICJ2aWRlby9xdWlja3RpbWUifS5nZXQoZXh0LCAidmlkZW8vbXA0IikKCiAgICBk",
+"ZWYgX2ZldGNoX3JhbmdlKHNlbGYsIGl0LCBzdGFydCwgZW5kKToKICAgICAgICByZXR1cm4gc2VsZi5f",
+"ZmV0Y2hfYmxvY2soaXQsIHN0YXJ0LCBlbmQpCgogICAgZGVmIF9jaHVuayhzZWxmLCBvZmYpOgogICAg",
+"ICAgIGlmIG9mZiA8ICgxNiA8PCAyMCk6CiAgICAgICAgICAgIHJldHVybiA2NCA8PCAxMAogICAgICAg",
+"IGlmIG9mZiA8ICg2NCA8PCAyMCk6CiAgICAgICAgICAgIHJldHVybiAxMjggPDwgMTAKICAgICAgICBy",
+"ZXR1cm4gbWF4KDY1NTM2LCBpbnQoc2VsZi5ibG9jayBvciAoMjU2IDw8IDEwKSkpCgogICAgZGVmIF9j",
+"YWNoZV9nZXQoc2VsZiwgaXQsIHAsIGV4cGVjdGVkX2xlbik6CiAgICAgICAgY2xvY2sgPSBpdC5nZXQo",
+"Il9jbG9jayIpCiAgICAgICAgaWYgY2xvY2sgaXMgTm9uZToKICAgICAgICAgICAgaGl0ID0gaXQuZ2V0",
+"KCJjYWNoZSIsIHt9KS5nZXQocCkKICAgICAgICAgICAgcmV0dXJuIGhpdCBpZiAoaGl0IGlzIG5vdCBO",
+"b25lIGFuZCBsZW4oaGl0KSA9PSBleHBlY3RlZF9sZW4pIGVsc2UgTm9uZQogICAgICAgIHdpdGggY2xv",
+"Y2s6CiAgICAgICAgICAgIGhpdCA9IGl0LmdldCgiY2FjaGUiLCB7fSkuZ2V0KHApCiAgICAgICAgICAg",
+"IHJldHVybiBoaXQgaWYgKGhpdCBpcyBub3QgTm9uZSBhbmQgbGVuKGhpdCkgPT0gZXhwZWN0ZWRfbGVu",
+"KSBlbHNlIE5vbmUKCiAgICBkZWYgX2NhY2hlX3B1dChzZWxmLCBpdCwgcCwgZCk6CiAgICAgICAgY2xv",
+"Y2sgPSBpdC5zZXRkZWZhdWx0KCJfY2xvY2siLCB0aHJlYWRpbmcuTG9jaygpKQogICAgICAgIHdpdGgg",
+"Y2xvY2s6CiAgICAgICAgICAgIGNhY2hlID0gaXQuZ2V0KCJjYWNoZSIpCiAgICAgICAgICAgIGlmIGNh",
+"Y2hlIGlzIE5vbmUgb3IgcCBpbiBjYWNoZToKICAgICAgICAgICAgICAgIHJldHVybgogICAgICAgICAg",
+"ICBjYWNoZVtwXSA9IGQKICAgICAgICAgICAgaXRbImNzaXplIl0gPSBpdC5nZXQoImNzaXplIiwgMCkg",
+"KyBsZW4oZCkKICAgICAgICAgICAgb3JkZXIgPSBpdC5zZXRkZWZhdWx0KCJjb3JkZXIiLCBbXSkKICAg",
+"ICAgICAgICAgb3JkZXIuYXBwZW5kKHApCiAgICAgICAgICAgIGNhcCA9IG1heCg0IDw8IDIwLCBpbnQo",
+"c2VsZi5jYWNoZV9tYXggb3IgKDE2IDw8IDIwKSkpCiAgICAgICAgICAgIHdoaWxlIGl0WyJjc2l6ZSJd",
+"ID4gY2FwIGFuZCBvcmRlcjoKICAgICAgICAgICAgICAgIGsgPSBvcmRlci5wb3AoMCkKICAgICAgICAg",
+"ICAgICAgIG9sZCA9IGNhY2hlLnBvcChrLCBOb25lKQogICAgICAgICAgICAgICAgaWYgb2xkIGlzIG5v",
+"dCBOb25lOgogICAgICAgICAgICAgICAgICAgIGl0WyJjc2l6ZSJdIC09IGxlbihvbGQpCgogICAgZGVm",
+"IF9xdWV1ZV9ibG9jayhzZWxmLCBpdCwgcCwgYiwgcG9vbD1Ob25lKToKICAgICAgICB3YW50X2xlbiA9",
+"IGIgLSBwICsgMQogICAgICAgIGNsb2NrID0gaXQuc2V0ZGVmYXVsdCgiX2Nsb2NrIiwgdGhyZWFkaW5n",
+"LkxvY2soKSkKICAgICAgICB3aXRoIGNsb2NrOgogICAgICAgICAgICBoaXQgPSBpdC5nZXQoImNhY2hl",
+"Iiwge30pLmdldChwKQogICAgICAgICAgICBpZiBoaXQgaXMgbm90IE5vbmUgYW5kIGxlbihoaXQpID09",
+"IHdhbnRfbGVuOgogICAgICAgICAgICAgICAgcmV0dXJuIE5vbmUKICAgICAgICAgICAgYnVzeSA9IGl0",
+"LnNldGRlZmF1bHQoImJ1c3kiLCB7fSkKICAgICAgICAgICAgY3VyID0gYnVzeS5nZXQocCkKICAgICAg",
+"ICAgICAgaWYgY3VyIGlzIG5vdCBOb25lIGFuZCBjdXJbMF0gPT0gYiBhbmQgbm90IGN1clsxXS5jYW5j",
+"ZWxsZWQoKToKICAgICAgICAgICAgICAgIHJldHVybiBjdXJbMV0KICAgICAgICAgICAgZiA9IChwb29s",
+"IG9yIHNlbGYuX3Bvb2wpLnN1Ym1pdChzZWxmLl9mZXRjaF9ibG9jaywgaXQsIHAsIGIpCiAgICAgICAg",
+"ICAgIGJ1c3lbcF0gPSAoYiwgZikKCiAgICAgICAgZGVmIF9kb25lKGZmLCBwPXAsIGI9Yik6CiAgICAg",
+"ICAgICAgIGQgPSBiIiIKICAgICAgICAgICAgaWYgbm90IGZmLmNhbmNlbGxlZCgpOgogICAgICAgICAg",
+"ICAgICAgdHJ5OgogICAgICAgICAgICAgICAgICAgIGQgPSBmZi5yZXN1bHQoKQogICAgICAgICAgICAg",
+"ICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAgICAgICBkID0gYiIiCiAgICAgICAgICAg",
+"IGlmIGQgYW5kIGxlbihkKSA9PSBiIC0gcCArIDE6CiAgICAgICAgICAgICAgICBzZWxmLl9jYWNoZV9w",
+"dXQoaXQsIHAsIGQpCiAgICAgICAgICAgIHdpdGggY2xvY2s6CiAgICAgICAgICAgICAgICBjdXIyID0g",
+"aXQuZ2V0KCJidXN5Iiwge30pLmdldChwKQogICAgICAgICAgICAgICAgaWYgY3VyMiBpcyBub3QgTm9u",
+"ZSBhbmQgY3VyMlsxXSBpcyBmZjoKICAgICAgICAgICAgICAgICAgICBpdFsiYnVzeSJdLnBvcChwLCBO",
+"b25lKQoKICAgICAgICBmLmFkZF9kb25lX2NhbGxiYWNrKF9kb25lKQogICAgICAgIHJldHVybiBmCgog",
+"ICAgZGVmIF9zdGFydF93YXJtKHNlbGYsIGl0KToKICAgICAgICBpZiBpdC5nZXQoIndhcm0iKSBvciBz",
+"ZWxmLnByZWxvYWQgPD0gMDoKICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgaXRbIndhcm0iXSA9IFRy",
+"dWUKCiAgICAgICAgZGVmIHJ1bigpOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBzZWxm",
+"Ll9zbmlmZihpdCkKICAgICAgICAgICAgICAgIHRvdGFsID0gc2VsZi5fdG90YWxfc2l6ZShpdCkgLSBp",
+"bnQoaXQuZ2V0KCJzaGlmdCIpIG9yIDApCiAgICAgICAgICAgICAgICBpZiB0b3RhbCA8PSAwOgogICAg",
+"ICAgICAgICAgICAgICAgIHJldHVybgogICAgICAgICAgICAgICAgdG9wID0gbWluKHRvdGFsLCBzZWxm",
+"LnByZWxvYWQpCiAgICAgICAgICAgICAgICBqb2JzLCBwID0gW10sIDAKICAgICAgICAgICAgICAgIHdo",
+"aWxlIHAgPCB0b3A6CiAgICAgICAgICAgICAgICAgICAgYiA9IG1pbih0b3AgLSAxLCBwICsgc2VsZi5f",
+"Y2h1bmsocCkgLSAxKQogICAgICAgICAgICAgICAgICAgIGpvYnMuYXBwZW5kKChwLCBiKSkKICAgICAg",
+"ICAgICAgICAgICAgICBwID0gYiArIDEKICAgICAgICAgICAgICAgIGZvciBhLCBiIGluIGpvYnM6CiAg",
+"ICAgICAgICAgICAgICAgICAgc2VsZi5fcXVldWVfYmxvY2soaXQsIGEsIGIsIHBvb2w9c2VsZi5fd2Fy",
+"bV9wb29sKQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgcGFzcwoK",
+"ICAgICAgICB0cnk6CiAgICAgICAgICAgIHRocmVhZGluZy5UaHJlYWQodGFyZ2V0PXJ1biwgZGFlbW9u",
+"PVRydWUpLnN0YXJ0KCkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICBwYXNzCgog",
+"ICAgZGVmIF9wdW1wKHNlbGYsIGl0LCBoYW5kbGVyLCBzdGFydCwgZW5kKToKICAgICAgICB0b3RhbCA9",
+"IGVuZCAtIHN0YXJ0ICsgMQogICAgICAgIGlmIHRvdGFsIDw9IDA6CiAgICAgICAgICAgIHJldHVybiBU",
+"cnVlCiAgICAgICAgd2ZpbGUgPSBoYW5kbGVyLndmaWxlCiAgICAgICAgYm91bmRzLCBwb3MgPSBbXSwg",
+"c3RhcnQKICAgICAgICB3aGlsZSBwb3MgPD0gZW5kOgogICAgICAgICAgICBiID0gbWluKGVuZCwgcG9z",
+"ICsgc2VsZi5fY2h1bmsocG9zIC0gc3RhcnQpIC0gMSkKICAgICAgICAgICAgYm91bmRzLmFwcGVuZCgo",
+"cG9zLCBiKSkKICAgICAgICAgICAgcG9zID0gYiArIDEKICAgICAgICBuID0gbGVuKGJvdW5kcykKICAg",
+"ICAgICBXID0gbWF4KDEsIGludChzZWxmLnRocmVhZCBvciAxNikpCiAgICAgICAgbG9vayA9IG1pbihu",
+"LCBXICsgbWF4KDQsIFcgLy8gMikpCiAgICAgICAgcGVuZGluZyA9IHt9CiAgICAgICAgaWR4ID0gMAoK",
+"ICAgICAgICBkZWYgcHVzaChpKToKICAgICAgICAgICAgcCwgYiA9IGJvdW5kc1tpXQogICAgICAgICAg",
+"ICBoaXQgPSBzZWxmLl9jYWNoZV9nZXQoaXQsIHAsIGIgLSBwICsgMSkKICAgICAgICAgICAgaWYgaGl0",
+"IGlzIG5vdCBOb25lOgogICAgICAgICAgICAgICAgcGVuZGluZ1twXSA9IGhpdAogICAgICAgICAgICAg",
+"ICAgcmV0dXJuCiAgICAgICAgICAgIHBlbmRpbmdbcF0gPSBzZWxmLl9xdWV1ZV9ibG9jayhpdCwgcCwg",
+"YikKCiAgICAgICAgd2hpbGUgaWR4IDwgbG9vazoKICAgICAgICAgICAgcHVzaChpZHgpCiAgICAgICAg",
+"ICAgIGlkeCArPSAxCgogICAgICAgIG9rID0gVHJ1ZQogICAgICAgIHRyeToKICAgICAgICAgICAgZm9y",
+"IGsgaW4gcmFuZ2Uobik6CiAgICAgICAgICAgICAgICBwLCBiID0gYm91bmRzW2tdCiAgICAgICAgICAg",
+"ICAgICB2ID0gcGVuZGluZy5wb3AocCwgTm9uZSkKICAgICAgICAgICAgICAgIGlmIHYgaXMgTm9uZToK",
+"ICAgICAgICAgICAgICAgICAgICBoaXQgPSBzZWxmLl9jYWNoZV9nZXQoaXQsIHAsIGIgLSBwICsgMSkK",
+"ICAgICAgICAgICAgICAgICAgICBpZiBoaXQgaXMgbm90IE5vbmU6CiAgICAgICAgICAgICAgICAgICAg",
+"ICAgIHYgPSBoaXQKICAgICAgICAgICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAgICAgICAg",
+"ICB2ID0gc2VsZi5fcXVldWVfYmxvY2soaXQsIHAsIGIpIG9yIHNlbGYuX3Bvb2wuc3VibWl0KHNlbGYu",
+"X2ZldGNoX2Jsb2NrLCBpdCwgcCwgYikKICAgICAgICAgICAgICAgIGlmIGlzaW5zdGFuY2UodiwgYnl0",
+"ZXMpOgogICAgICAgICAgICAgICAgICAgIGQgPSB2CiAgICAgICAgICAgICAgICBlbHNlOgogICAgICAg",
+"ICAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgICAgICAgICAgZCA9IHYucmVzdWx0KHRpbWVv",
+"dXQ9OTApCiAgICAgICAgICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAg",
+"ICAgICAgICAgZCA9IGIiIgogICAgICAgICAgICAgICAgaWYgbm90IGQ6CiAgICAgICAgICAgICAgICAg",
+"ICAgb2sgPSBGYWxzZQogICAgICAgICAgICAgICAgICAgIGJyZWFrCiAgICAgICAgICAgICAgICB0cnk6",
+"CiAgICAgICAgICAgICAgICAgICAgd2ZpbGUud3JpdGUoZCkKICAgICAgICAgICAgICAgICAgICB3Zmls",
+"ZS5mbHVzaCgpCiAgICAgICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAg",
+"ICAgIG9rID0gRmFsc2UKICAgICAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICAgICAgd2hp",
+"bGUgaWR4IDwgbiBhbmQgbGVuKHBlbmRpbmcpIDwgbG9vazoKICAgICAgICAgICAgICAgICAgICBwdXNo",
+"KGlkeCkKICAgICAgICAgICAgICAgICAgICBpZHggKz0gMQogICAgICAgIGZpbmFsbHk6CiAgICAgICAg",
+"ICAgIGlmIG5vdCBvayBhbmQgcGVuZGluZzoKICAgICAgICAgICAgICAgIGZvciB2IGluIHBlbmRpbmcu",
+"dmFsdWVzKCk6CiAgICAgICAgICAgICAgICAgICAgaWYgbm90IGlzaW5zdGFuY2UodiwgYnl0ZXMpIGFu",
+"ZCBoYXNhdHRyKHYsICJjYW5jZWwiKToKICAgICAgICAgICAgICAgICAgICAgICAgdHJ5OgogICAgICAg",
+"ICAgICAgICAgICAgICAgICAgICAgdi5jYW5jZWwoKQogICAgICAgICAgICAgICAgICAgICAgICBleGNl",
+"cHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgcGFzcwogICAgICAgIHJldHVy",
+"biBvawoKICAgIEBzdGF0aWNtZXRob2QKICAgIGRlZiBfZW1wdHkoaGFuZGxlciwgY29kZSk6CiAgICAg",
+"ICAgdHJ5OgogICAgICAgICAgICBoYW5kbGVyLnNlbmRfcmVzcG9uc2UoY29kZSkKICAgICAgICAgICAg",
+"aGFuZGxlci5zZW5kX2hlYWRlcigiQ29udGVudC1MZW5ndGgiLCAiMCIpCiAgICAgICAgICAgIGhhbmRs",
+"ZXIuZW5kX2hlYWRlcnMoKQogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgIHBhc3MK",
+"CiAgICBkZWYgX2hhbmRsZShzZWxmLCBoYW5kbGVyKToKICAgICAgICB0cnk6CiAgICAgICAgICAgIHBh",
+"dGggPSBoYW5kbGVyLnBhdGguc3BsaXQoIj8iKVswXS5zdHJpcCgiLyIpCiAgICAgICAgICAgIHBhcnRz",
+"ID0gcGF0aC5zcGxpdCgiLyIpCiAgICAgICAgICAgIGlmIGxlbihwYXJ0cykgIT0gMiBvciBwYXJ0c1sw",
+"XSBub3QgaW4gKCJzIiwgInByb2JlIik6CiAgICAgICAgICAgICAgICBzZWxmLl9lbXB0eShoYW5kbGVy",
+"LCA0MDQpCiAgICAgICAgICAgICAgICByZXR1cm4KICAgICAgICAgICAgbW9kZSwgc2lkID0gcGFydHMK",
+"ICAgICAgICAgICAgd2l0aCBzZWxmLl9sb2NrOgogICAgICAgICAgICAgICAgaXQgPSBzZWxmLl9pdGVt",
+"cy5nZXQoc2lkKQogICAgICAgICAgICBpZiBub3QgaXQ6CiAgICAgICAgICAgICAgICBzZWxmLl9lbXB0",
+"eShoYW5kbGVyLCA0MDQpCiAgICAgICAgICAgICAgICByZXR1cm4KICAgICAgICAgICAgaWYgbW9kZSA9",
+"PSAicHJvYmUiOgogICAgICAgICAgICAgICAgYm9keSA9IHNlbGYuX2ZldGNoX3JhbmdlKGl0LCAwLCAy",
+"NTUpCiAgICAgICAgICAgICAgICBoYW5kbGVyLnNlbmRfcmVzcG9uc2UoMjAwIGlmIGJvZHkgZWxzZSA1",
+"MDIpCiAgICAgICAgICAgICAgICBoYW5kbGVyLnNlbmRfaGVhZGVyKCJDb250ZW50LVR5cGUiLCAiYXBw",
+"bGljYXRpb24vb2N0ZXQtc3RyZWFtIikKICAgICAgICAgICAgICAgIGhhbmRsZXIuc2VuZF9oZWFkZXIo",
+"IkNvbnRlbnQtTGVuZ3RoIiwgc3RyKGxlbihib2R5KSkpCiAgICAgICAgICAgICAgICBoYW5kbGVyLmVu",
+"ZF9oZWFkZXJzKCkKICAgICAgICAgICAgICAgIGlmIGJvZHk6CiAgICAgICAgICAgICAgICAgICAgaGFu",
+"ZGxlci53ZmlsZS53cml0ZShib2R5KQogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIHNl",
+"bGYuX3NuaWZmKGl0KQogICAgICAgICAgICB0b3RhbCA9IHNlbGYuX3RvdGFsX3NpemUoaXQpIC0gaW50",
+"KGl0LmdldCgic2hpZnQiKSBvciAwKQogICAgICAgICAgICBpZiB0b3RhbCA8PSAwOgogICAgICAgICAg",
+"ICAgICAgc2VsZi5fZW1wdHkoaGFuZGxlciwgNTAyKQogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAg",
+"ICAgICAgIHJhdyA9IGhhbmRsZXIuaGVhZGVycy5nZXQoIlJhbmdlIikgb3IgIiIKICAgICAgICAgICAg",
+"Zmlyc3QgPSByZS5zZWFyY2gociJieXRlcz0oXGQrKSIsIHJhdykKICAgICAgICAgICAgaWYgZmlyc3Qg",
+"YW5kIHRvdGFsIGFuZCBpbnQoZmlyc3QuZ3JvdXAoMSkpID49IHRvdGFsOgogICAgICAgICAgICAgICAg",
+"aGFuZGxlci5zZW5kX3Jlc3BvbnNlKDQxNikKICAgICAgICAgICAgICAgIGhhbmRsZXIuc2VuZF9oZWFk",
+"ZXIoIkNvbnRlbnQtUmFuZ2UiLCAiYnl0ZXMgKi8lZCIgJSB0b3RhbCkKICAgICAgICAgICAgICAgIGhh",
+"bmRsZXIuc2VuZF9oZWFkZXIoIkNvbnRlbnQtTGVuZ3RoIiwgIjAiKQogICAgICAgICAgICAgICAgaGFu",
+"ZGxlci5lbmRfaGVhZGVycygpCiAgICAgICAgICAgICAgICByZXR1cm4KICAgICAgICAgICAgc3RhcnQs",
+"IGVuZCA9IHNlbGYuX3BhcnNlX3JhbmdlKHJhdywgdG90YWwpCiAgICAgICAgICAgIGxlbmd0aCA9IGVu",
+"ZCAtIHN0YXJ0ICsgMQogICAgICAgICAgICBoYXNfcmFuZ2UgPSBib29sKGhhbmRsZXIuaGVhZGVycy5n",
+"ZXQoIlJhbmdlIikpCiAgICAgICAgICAgIGhhbmRsZXIuc2VuZF9yZXNwb25zZSgyMDYgaWYgaGFzX3Jh",
+"bmdlIGVsc2UgMjAwKQogICAgICAgICAgICBoYW5kbGVyLnNlbmRfaGVhZGVyKCJDb250ZW50LVR5cGUi",
+"LCBpdC5nZXQoImN0eXBlIikgb3Igc2VsZi5fZXh0X21pbWUoaXQuZ2V0KCJ1cmwiKSBvciAiIikpCiAg",
+"ICAgICAgICAgIGhhbmRsZXIuc2VuZF9oZWFkZXIoIkFjY2VwdC1SYW5nZXMiLCAiYnl0ZXMiKQogICAg",
+"ICAgICAgICBoYW5kbGVyLnNlbmRfaGVhZGVyKCJDb250ZW50LUxlbmd0aCIsIHN0cihsZW5ndGgpKQog",
+"ICAgICAgICAgICBpZiBoYXNfcmFuZ2U6CiAgICAgICAgICAgICAgICBoYW5kbGVyLnNlbmRfaGVhZGVy",
+"KCJDb250ZW50LVJhbmdlIiwgImJ5dGVzICVkLSVkLyVkIiAlIChzdGFydCwgZW5kLCB0b3RhbCkpCiAg",
+"ICAgICAgICAgIGhhbmRsZXIuZW5kX2hlYWRlcnMoKQogICAgICAgICAgICBpZiBoYW5kbGVyLmNvbW1h",
+"bmQgPT0gIkhFQUQiOgogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIGlmIG5vdCBzZWxm",
+"Ll9wdW1wKGl0LCBoYW5kbGVyLCBzdGFydCwgZW5kKToKICAgICAgICAgICAgICAgIGhhbmRsZXIuY2xv",
+"c2VfY29ubmVjdGlvbiA9IFRydWUKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICB0",
+"cnk6CiAgICAgICAgICAgICAgICBoYW5kbGVyLnNlbmRfcmVzcG9uc2UoNTAwKQogICAgICAgICAgICAg",
+"ICAgaGFuZGxlci5zZW5kX2hlYWRlcigiQ29udGVudC1MZW5ndGgiLCAiMCIpCiAgICAgICAgICAgICAg",
+"ICBoYW5kbGVyLmVuZF9oZWFkZXJzKCkKICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAg",
+"ICAgICAgICAgIHBhc3MKCgpGSUxURVJTX1dFQlNIQVJFID0gewogICAgImNhdGVJZCI6IFt7Im4iOiAi",
+"55S15b2xIiwgInYiOiAiMSJ9LCB7Im4iOiAi5Ymn6ZuGIiwgInYiOiAiMiJ9LCB7Im4iOiAi57u86Im6",
+"IiwgInYiOiAiMyJ9LAogICAgICAgICAgICAgICB7Im4iOiAi5Yqo5ryrIiwgInYiOiAiNCJ9LCB7Im4i",
+"OiAi57qq5b2V54mHIiwgInYiOiAiNSJ9LCB7Im4iOiAi55+t5YmnIiwgInYiOiAiMjYifV0sCiAgICAi",
+"Y2xhc3MiOiBbeyJuIjogIuWFqOmDqCIsICJ2IjogIiJ9LCB7Im4iOiAiTmV0ZmxpeCIsICJ2IjogIk5l",
+"dGZsaXgifSwKICAgICAgICAgICAgICB7Im4iOiAi5oOK5oKaIiwgInYiOiAi5oOK5oKaIn0sIHsibiI6",
+"ICLmgqznlpEiLCAidiI6ICLmgqznlpEifSwgeyJuIjogIuWJp+aDhSIsICJ2IjogIuWJp+aDhSJ9LAog",
+"ICAgICAgICAgICAgIHsibiI6ICLngb7pmr4iLCAidiI6ICLngb7pmr4ifSwgeyJuIjogIuWGkumZqSIs",
+"ICJ2IjogIuWGkumZqSJ9LCB7Im4iOiAi5Yqo5L2cIiwgInYiOiAi5Yqo5L2cIn0sCiAgICAgICAgICAg",
+"ICAgeyJuIjogIuenkeW5uyIsICJ2IjogIuenkeW5uyJ9LCB7Im4iOiAi5Zac5YmnIiwgInYiOiAi5Zac",
+"5YmnIn0sIHsibiI6ICLniLHmg4UiLCAidiI6ICLniLHmg4UifSwKICAgICAgICAgICAgICB7Im4iOiAi",
+"5aWH5bm7IiwgInYiOiAi5aWH5bm7In0sIHsibiI6ICLmgZDmgJYiLCAidiI6ICLmgZDmgJYifSwgeyJu",
+"IjogIuaImOS6iSIsICJ2IjogIuaImOS6iSJ9LAogICAgICAgICAgICAgIHsibiI6ICLniq/nvaoiLCAi",
+"diI6ICLniq/nvaoifSwgeyJuIjogIuWKqOeUuyIsICJ2IjogIuWKqOeUuyJ9LCB7Im4iOiAi5Y+k6KOF",
+"IiwgInYiOiAi5Y+k6KOFIn0sCiAgICAgICAgICAgICAgeyJuIjogIuatpuS+oCIsICJ2IjogIuatpuS+",
+"oCJ9LCB7Im4iOiAi5p2D6LCLIiwgInYiOiAi5p2D6LCLIn0sIHsibiI6ICLlrrbluq0iLCAidiI6ICLl",
+"rrbluq0ifSwKICAgICAgICAgICAgICB7Im4iOiAi5Y6G5Y+yIiwgInYiOiAi5Y6G5Y+yIn0sIHsibiI6",
+"ICLkvKDorrAiLCAidiI6ICLkvKDorrAifSwgeyJuIjogIuitpuWMqiIsICJ2IjogIuitpuWMqiJ9LAog",
+"ICAgICAgICAgICAgIHsibiI6ICLmsZ/muZYiLCAidiI6ICLmsZ/muZYifSwgeyJuIjogIuiBjOWcuiIs",
+"ICJ2IjogIuiBjOWcuiJ9LCB7Im4iOiAi6Z+z5LmQIiwgInYiOiAi6Z+z5LmQIn0sCiAgICAgICAgICAg",
+"ICAgeyJuIjogIuatjOiIniIsICJ2IjogIuatjOiIniJ9LCB7Im4iOiAi6L+Q5YqoIiwgInYiOiAi6L+Q",
+"5YqoIn0sIHsibiI6ICLlirHlv5ciLCAidiI6ICLlirHlv5cifSwKICAgICAgICAgICAgICB7Im4iOiAi",
+"5ZCMeGluZyIsICJ2IjogIuWQjHhpbmcifSwgeyJuIjogIuaNoui6qyIsICJ2IjogIuaNoui6qyJ9XSwK",
+"ICAgICJhcmVhIjogW3sibiI6ICLlhajpg6giLCAidiI6ICIifSwgeyJuIjogIuWkp+mZhiIsICJ2Ijog",
+"IuWkp+mZhiJ9LCB7Im4iOiAi6aaZ5rivIiwgInYiOiAi6aaZ5rivIn0sCiAgICAgICAgICAgICB7Im4i",
+"OiAi5Y+w5rm+IiwgInYiOiAi5Y+w5rm+In0sIHsibiI6ICLnvo7lm70iLCAidiI6ICLnvo7lm70ifSwg",
+"eyJuIjogIumfqeWbvSIsICJ2IjogIumfqeWbvSJ9LAogICAgICAgICAgICAgeyJuIjogIuaXpeacrCIs",
+"ICJ2IjogIuaXpeacrCJ9LCB7Im4iOiAi6Iux5Zu9IiwgInYiOiAi6Iux5Zu9In0sIHsibiI6ICLms7Dl",
+"m70iLCAidiI6ICLms7Dlm70ifSwKICAgICAgICAgICAgIHsibiI6ICLms5Xlm70iLCAidiI6ICLms5Xl",
+"m70ifSwgeyJuIjogIuWNsOW6piIsICJ2IjogIuWNsOW6piJ9LCB7Im4iOiAi6KW/54+t54mZIiwgInYi",
+"OiAi6KW/54+t54mZIn0sCiAgICAgICAgICAgICB7Im4iOiAi5L+E572X5pavIiwgInYiOiAi5L+E572X",
+"5pavIn0sIHsibiI6ICLliqDmi7/lpKciLCAidiI6ICLliqDmi7/lpKcifSwKICAgICAgICAgICAgIHsi",
+"biI6ICLmvrPlpKfliKnkupoiLCAidiI6ICLmvrPlpKfliKnkupoifSwgeyJuIjogIuaEj+Wkp+WIqSIs",
+"ICJ2IjogIuaEj+Wkp+WIqSJ9LAogICAgICAgICAgICAgeyJuIjogIuW+t+WbvSIsICJ2IjogIuW+t+Wb",
+"vSJ9LCB7Im4iOiAi5YW25LuWIiwgInYiOiAi5YW25LuWIn1dLAogICAgInllYXIiOiBbeyJuIjogIuWF",
+"qOmDqCIsICJ2IjogIiJ9XSArIFt7Im4iOiBzdHIoeSksICJ2Ijogc3RyKHkpfSBmb3IgeSBpbiByYW5n",
+"ZSgyMDI2LCAxOTk5LCAtMSldLAogICAgImJ5IjogW3sibiI6ICLmnIDmlrAiLCAidiI6ICJ0aW1lIn0s",
+"IHsibiI6ICLmnIDng60iLCAidiI6ICJoaXRzIn0sIHsibiI6ICLpq5jliIblpb3or4QiLCAidiI6ICJz",
+"Y29yZSJ9XSwKfQoKQ0FUX0FMSUFTRVMgPSB7CiAgICAiNCI6ICAoIuWKqOa8qyIsICLliqjnlLsiLCAi",
+"5Y2h6YCaIiksCiAgICAiMiI6ICAoIuWJp+mbhiIsICLnlLXop4bliaciLCAi6L+e57ut5YmnIiksCiAg",
+"ICAiMSI6ICAoIueUteW9sSIsICLlvbHniYciKSwKICAgICIzIjogICgi57u86Im6IiwgIuWoseS5kCIp",
+"LAogICAgIjUiOiAgKCLnuqrlvZXniYciLCAi57qq5b2VIiksCiAgICAiMjYiOiAoIuefreWJpyIsICLl",
+"vq7nn63liaciKSwKfQpfQ0FUX1NLSVBfUFJFRklYID0gKCLmm7TlpJoiLCAi5YWo6YOoIiwgIuafpeec",
+"iyIsICLpppbpobUiKQoKCmRlZiBtYWNjbXNfY2F0ZWdvcmllcyhzaXRlKToKICAgIHJldHVybiBGSUxU",
+"RVJTX1dFQlNIQVJFWyJjYXRlSWQiXQoKCmRlZiB3ZWJzaGFyZV90eXBlX21hcChzaXRlKToKICAgIGlm",
+"ICJfdHlwZW1hcCIgaW4gc2l0ZToKICAgICAgICByZXR1cm4gc2l0ZVsiX3R5cGVtYXAiXQogICAgdG1h",
+"cCA9IE5vbmUKICAgIHRyeToKICAgICAgICBfZW5zdXJlX3VybChzaXRlKQogICAgICAgIHBhaXJzID0g",
+"W10KICAgICAgICBmb3IgcGF0aCBpbiAoIi8iLCAiL2luZGV4LnBocC92b2Qvc2hvdy9pZC8xLmh0bWwi",
+"KToKICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgaHRtbCA9IGh0dHBfZ2V0KHNpdGVbInNl",
+"c3Npb24iXSwgc2l0ZVsidXJsIl0gKyBwYXRoLCB0aW1lb3V0PTgpCiAgICAgICAgICAgIGV4Y2VwdCBF",
+"eGNlcHRpb246CiAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICBpZiBCZWF1dGlmdWxT",
+"b3VwIGlzIG5vdCBOb25lOgogICAgICAgICAgICAgICAgc291cCA9IEJlYXV0aWZ1bFNvdXAoaHRtbCwg",
+"Imh0bWwucGFyc2VyIikKICAgICAgICAgICAgICAgIGZvciBhIGluIHNvdXAuc2VsZWN0KCJhW2hyZWYq",
+"PScvdm9kL3R5cGUvaWQvJ10sIGFbaHJlZio9Jy92b2Qvc2hvdy9pZC8nXSIpOgogICAgICAgICAgICAg",
+"ICAgICAgIG0gPSByZS5zZWFyY2gociIvaWQvKFxkKykiLCBhLmdldCgiaHJlZiIsICIiKSkKICAgICAg",
+"ICAgICAgICAgICAgICBuYW1lID0gKGEuZ2V0KCJ0aXRsZSIpIG9yIGEuZ2V0X3RleHQoc3RyaXA9VHJ1",
+"ZSkgb3IgIiIpLnN0cmlwKCkKICAgICAgICAgICAgICAgICAgICBpZiBtIGFuZCBuYW1lOgogICAgICAg",
+"ICAgICAgICAgICAgICAgICBwYWlycy5hcHBlbmQoKG0uZ3JvdXAoMSksIG5hbWUpKQogICAgICAgICAg",
+"ICBlbHNlOgogICAgICAgICAgICAgICAgZm9yIG0gaW4gcmUuZmluZGl0ZXIocic8YVtePl0qaHJlZj0i",
+"W14iXSovdm9kLyg/OnR5cGV8c2hvdykvaWQvKFxkKylbXiJdKiJbXj5dKj4oLio/KTwvYT4nLAogICAg",
+"ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgaHRtbCwgcmUuUyk6CiAgICAgICAgICAgICAg",
+"ICAgICAgbmFtZSA9IHJlLnN1YihyIjxbXj5dKz4iLCAiIiwgbS5ncm91cCgyKSkuc3RyaXAoKQogICAg",
+"ICAgICAgICAgICAgICAgIGlmIG5hbWU6CiAgICAgICAgICAgICAgICAgICAgICAgIHBhaXJzLmFwcGVu",
+"ZCgobS5ncm91cCgxKSwgbmFtZSkpCiAgICAgICAgICAgIGlmIHBhaXJzOgogICAgICAgICAgICAgICAg",
+"YnJlYWsKICAgICAgICBjbGVhbiwgc2VlbiA9IFtdLCBzZXQoKQogICAgICAgIGZvciByaWQsIG5hbWUg",
+"aW4gcGFpcnM6CiAgICAgICAgICAgIG5hbWUgPSBuYW1lLnJlcGxhY2UoIlx4YTAiLCAiIikucmVwbGFj",
+"ZSgiJm5ic3A7IiwgIiIpLnN0cmlwKCkKICAgICAgICAgICAgaWYgbm90IG5hbWUgb3IgbmFtZS5zdGFy",
+"dHN3aXRoKF9DQVRfU0tJUF9QUkVGSVgpIG9yIChyaWQsIG5hbWUpIGluIHNlZW46CiAgICAgICAgICAg",
+"ICAgICBjb250aW51ZQogICAgICAgICAgICBzZWVuLmFkZCgocmlkLCBuYW1lKSkKICAgICAgICAgICAg",
+"Y2xlYW4uYXBwZW5kKChyaWQsIG5hbWUpKQogICAgICAgIGlmIGNsZWFuOgogICAgICAgICAgICB0bWFw",
+"ID0ge30KICAgICAgICAgICAgZm9yIHN0ZCwgYWxpYXNlcyBpbiBDQVRfQUxJQVNFUy5pdGVtcygpOgog",
+"ICAgICAgICAgICAgICAgZm9yIHJpZCwgbmFtZSBpbiBjbGVhbjoKICAgICAgICAgICAgICAgICAgICBp",
+"ZiBhbnkoYSBpbiBuYW1lIGZvciBhIGluIGFsaWFzZXMpOgogICAgICAgICAgICAgICAgICAgICAgICB0",
+"bWFwLnNldGRlZmF1bHQoc3RkLCByaWQpCiAgICAgICAgICAgICAgICAgICAgICAgIGJyZWFrCiAgICAg",
+"ICAgICAgIGlmIG5vdCB0bWFwOgogICAgICAgICAgICAgICAgaWRzID0ge3JpZCBmb3IgcmlkLCBfIGlu",
+"IGNsZWFufQogICAgICAgICAgICAgICAgaWYgeyIxIiwgIjIiLCAiMyIsICI0In0gPD0gaWRzOgogICAg",
+"ICAgICAgICAgICAgICAgIHRtYXAgPSB7IjEiOiAiMSIsICIyIjogIjIiLCAiMyI6ICIzIiwgIjQiOiAi",
+"NCJ9CiAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgIHRtYXAgPSBOb25lCiAgICBzaXRlWyJfdHlw",
+"ZW1hcCJdID0gdG1hcAogICAgcmV0dXJuIHRtYXAKCgpkZWYgcmVzb2x2ZV93ZWJzaGFyZV9jYXQoc2l0",
+"ZSwgc3RkX2lkKToKICAgIHRtYXAgPSB3ZWJzaGFyZV90eXBlX21hcChzaXRlKQogICAgaWYgdG1hcCBp",
+"cyBOb25lOgogICAgICAgIHJldHVybiBzdHIoc3RkX2lkKQogICAgcmV0dXJuIHRtYXAuZ2V0KHN0cihz",
+"dGRfaWQpKQoKCmRlZiBtYWNjbXNfY2F0ZWdvcnlfdXJsKHNpdGUsIGNhdF9pZCwgcGcsIGV4dGVuZCk6",
+"CiAgICBleHRlbmQgPSBleHRlbmQgb3Ige30KICAgIGNscyA9IHF1b3RlKGV4dGVuZC5nZXQoImNsYXNz",
+"IiwgIiIpIG9yICIiKQogICAgYXJlYSA9IHF1b3RlKGV4dGVuZC5nZXQoImFyZWEiLCAiIikgb3IgIiIp",
+"CiAgICB5ZWFyID0gZXh0ZW5kLmdldCgieWVhciIsICIiKSBvciAiIgogICAgYnkgPSBleHRlbmQuZ2V0",
+"KCJieSIsICIiKSBvciAiIgogICAgaWYgY2xzIG9yIGFyZWEgb3IgeWVhciBvciBieToKICAgICAgICB1",
+"ID0gZiJ7c2l0ZVsndXJsJ119L2luZGV4LnBocC92b2Qvc2hvdyIKICAgICAgICBpZiBhcmVhOgogICAg",
+"ICAgICAgICB1ICs9IGYiL2FyZWEve2FyZWF9IgogICAgICAgIGlmIGJ5OgogICAgICAgICAgICB1ICs9",
+"IGYiL2J5L3tieX0iCiAgICAgICAgaWYgY2xzOgogICAgICAgICAgICB1ICs9IGYiL2NsYXNzL3tjbHN9",
+"IgogICAgICAgIHUgKz0gZiIvaWQve2NhdF9pZH0vcGFnZS97cGd9IgogICAgICAgIGlmIHllYXI6CiAg",
+"ICAgICAgICAgIHUgKz0gZiIveWVhci97eWVhcn0iCiAgICAgICAgcmV0dXJuIHUgKyAiLmh0bWwiCiAg",
+"ICByZXR1cm4gZiJ7c2l0ZVsndXJsJ119L2luZGV4LnBocC92b2Qvc2hvdy9pZC97Y2F0X2lkfS9wYWdl",
+"L3twZ30uaHRtbCIKCgpkZWYgbWFjY21zX3BhcnNlX2xpc3Qoc2l0ZSwgaHRtbCk6CiAgICBpZiBCZWF1",
+"dGlmdWxTb3VwIGlzIE5vbmU6CiAgICAgICAgcmV0dXJuIFtdCiAgICBzb3VwID0gQmVhdXRpZnVsU291",
+"cChodG1sLCAiaHRtbC5wYXJzZXIiKQogICAgdm9kcyA9IFtdCiAgICBmb3IgaXRlbSBpbiBzb3VwLnNl",
+"bGVjdCgiLm1vZHVsZS1pdGVtIik6CiAgICAgICAgbGluayA9IGl0ZW0uc2VsZWN0X29uZSgiLm1vZHVs",
+"ZS1pdGVtLXBpYyBhIikgb3IgaXRlbS5zZWxlY3Rfb25lKCJhIikKICAgICAgICBpZiBsaW5rIGlzIE5v",
+"bmUgYW5kIGl0ZW0ubmFtZSA9PSAiYSIgYW5kIGl0ZW0uZ2V0KCJocmVmIik6CiAgICAgICAgICAgIGxp",
+"bmsgPSBpdGVtCiAgICAgICAgdGl0bGUgPSBpdGVtLnNlbGVjdF9vbmUoIi5tb2R1bGUtaXRlbS10aXRs",
+"ZSIpIG9yIGl0ZW0uc2VsZWN0X29uZSgiLm1vZHVsZS1wb3N0ZXItaXRlbS10aXRsZSIpCiAgICAgICAg",
+"cGljID0gaXRlbS5zZWxlY3Rfb25lKCIubW9kdWxlLWl0ZW0tcGljIGltZyIpIG9yIGl0ZW0uc2VsZWN0",
+"X29uZSgiaW1nIikKICAgICAgICByZW1hcmsgPSBpdGVtLnNlbGVjdF9vbmUoIi5tb2R1bGUtaXRlbS10",
+"ZXh0Iikgb3IgaXRlbS5zZWxlY3Rfb25lKCIubW9kdWxlLWl0ZW0tbm90ZSIpCiAgICAgICAgaWYgbGlu",
+"ayBhbmQgKHRpdGxlIG9yIGxpbmsuZ2V0KCJ0aXRsZSIpKToKICAgICAgICAgICAgdm9kcy5hcHBlbmQo",
+"ewogICAgICAgICAgICAgICAgInZvZF9pZCI6IF90b19kZXRhaWxfdXJsKF9hYnMoc2l0ZVsidXJsIl0s",
+"IGxpbmsuZ2V0KCJocmVmIiwgIiIpKSksCiAgICAgICAgICAgICAgICAidm9kX25hbWUiOiAodGl0bGUu",
+"Z2V0X3RleHQoc3RyaXA9VHJ1ZSkgaWYgdGl0bGUgZWxzZSAiIikgb3IgbGluay5nZXQoInRpdGxlIiwg",
+"IiIpLAogICAgICAgICAgICAgICAgInZvZF9waWMiOiAocGljLmdldCgiZGF0YS1zcmMiKSBvciBwaWMu",
+"Z2V0KCJkYXRhLW9yaWdpbmFsIikgb3IgcGljLmdldCgic3JjIikpIGlmIHBpYyBlbHNlICIiLAogICAg",
+"ICAgICAgICAgICAgInZvZF9yZW1hcmtzIjogcmVtYXJrLmdldF90ZXh0KHN0cmlwPVRydWUpIGlmIHJl",
+"bWFyayBlbHNlICIiLAogICAgICAgICAgICB9KQogICAgaWYgbm90IHZvZHM6CiAgICAgICAgZm9yIGl0",
+"ZW0gaW4gc291cC5zZWxlY3QoIi5tb2R1bGUtY2FyZC1pdGVtLCAubW9kdWxlLXNlYXJjaC1pdGVtLCAu",
+"bW9kdWxlLWl0ZW1zIC5tb2R1bGUtaXRlbSIpOgogICAgICAgICAgICBsaW5rID0gaXRlbS5zZWxlY3Rf",
+"b25lKCJhIikKICAgICAgICAgICAgcGljID0gaXRlbS5zZWxlY3Rfb25lKCJpbWciKQogICAgICAgICAg",
+"ICBpZiBsaW5rIGFuZCBsaW5rLmdldCgiaHJlZiIpOgogICAgICAgICAgICAgICAgbmFtZSA9IGxpbmsu",
+"Z2V0KCJ0aXRsZSIpIG9yIChwaWMuZ2V0KCJhbHQiKSBpZiBwaWMgZWxzZSAiIikgb3IgbGluay5nZXRf",
+"dGV4dChzdHJpcD1UcnVlKQogICAgICAgICAgICAgICAgdm9kcy5hcHBlbmQoeyJ2b2RfaWQiOiBfdG9f",
+"ZGV0YWlsX3VybChfYWJzKHNpdGVbInVybCJdLCBsaW5rWyJocmVmIl0pKSwKICAgICAgICAgICAgICAg",
+"ICAgICAgICAgICAgICAidm9kX25hbWUiOiBuYW1lLAogICAgICAgICAgICAgICAgICAgICAgICAgICAg",
+"ICJ2b2RfcGljIjogKHBpYy5nZXQoImRhdGEtc3JjIikgb3IgcGljLmdldCgic3JjIikpIGlmIHBpYyBl",
+"bHNlICIiLAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICJ2b2RfcmVtYXJrcyI6ICIifSkKICAg",
+"IHJldHVybiB2b2RzCgoKZGVmIG1hY2Ntc19jYXRlZ29yeV9odG1sKHNpdGUsIHRpZCwgcGcsIGV4dGVu",
+"ZCk6CiAgICBjYXRfaWQgPSAoZXh0ZW5kIG9yIHt9KS5nZXQoImNhdGVJZCIpIG9yIG1hY2Ntc19jYXRl",
+"Z29yaWVzKHNpdGUpWzBdWyJ2Il0KICAgIGlmIHNpdGVbInR5cGUiXSA9PSAid2Vic2hhcmUiOgogICAg",
+"ICAgIGNhdF9pZCA9IHJlc29sdmVfd2Vic2hhcmVfY2F0KHNpdGUsIGNhdF9pZCkKICAgICAgICBpZiBj",
+"YXRfaWQgaXMgTm9uZToKICAgICAgICAgICAgcmV0dXJuIFtdCiAgICBodG1sID0gaHR0cF9nZXQoc2l0",
+"ZVsic2Vzc2lvbiJdLCBtYWNjbXNfY2F0ZWdvcnlfdXJsKHNpdGUsIGNhdF9pZCwgcGcsIGV4dGVuZCBv",
+"ciB7fSkpCiAgICByZXR1cm4gbWFjY21zX3BhcnNlX2xpc3Qoc2l0ZSwgaHRtbCkKCgpkZWYgbWFjY21z",
+"X3NlYXJjaChzaXRlLCBrZXksIHBnKToKICAgIHVybCA9IGYie3NpdGVbJ3VybCddfS9pbmRleC5waHAv",
+"dm9kL3NlYXJjaC9wYWdlL3twZ30vd2Qve3F1b3RlKGtleSl9Lmh0bWwiCiAgICBodG1sID0gaHR0cF9n",
+"ZXQoc2l0ZVsic2Vzc2lvbiJdLCB1cmwpCiAgICBpZiBCZWF1dGlmdWxTb3VwIGlzIE5vbmU6CiAgICAg",
+"ICAgcmV0dXJuIFtdCiAgICBzb3VwID0gQmVhdXRpZnVsU291cChodG1sLCAiaHRtbC5wYXJzZXIiKQog",
+"ICAgdm9kcyA9IFtdCiAgICBmb3IgY2FyZCBpbiBzb3VwLnNlbGVjdCgiLm1vZHVsZS1zZWFyY2gtaXRl",
+"bSIpOgogICAgICAgIGxpbmsgPSBjYXJkLnNlbGVjdF9vbmUoImEiKQogICAgICAgIHRpdGxlID0gY2Fy",
+"ZC5zZWxlY3Rfb25lKCJoMyIpIG9yIGNhcmQuc2VsZWN0X29uZSgiLm1vZHVsZS1pdGVtLXRpdGxlIikK",
+"ICAgICAgICBwaWMgPSBjYXJkLnNlbGVjdF9vbmUoImltZyIpCiAgICAgICAgcmVtYXJrID0gY2FyZC5z",
+"ZWxlY3Rfb25lKCIudmlkZW8taW5mby1hdXgiKSBvciBjYXJkLnNlbGVjdF9vbmUoIi5tb2R1bGUtaXRl",
+"bS10ZXh0IikKICAgICAgICBpZiBsaW5rIGFuZCB0aXRsZToKICAgICAgICAgICAgdm9kcy5hcHBlbmQo",
+"ewogICAgICAgICAgICAgICAgInZvZF9pZCI6IF90b19kZXRhaWxfdXJsKF9hYnMoc2l0ZVsidXJsIl0s",
+"IGxpbmsuZ2V0KCJocmVmIiwgIiIpKSksCiAgICAgICAgICAgICAgICAidm9kX25hbWUiOiB0aXRsZS5n",
+"ZXRfdGV4dChzdHJpcD1UcnVlKSwKICAgICAgICAgICAgICAgICJ2b2RfcGljIjogKHBpYy5nZXQoImRh",
+"dGEtc3JjIikgb3IgcGljLmdldCgic3JjIikpIGlmIHBpYyBlbHNlICIiLAogICAgICAgICAgICAgICAg",
+"InZvZF9yZW1hcmtzIjogcmVtYXJrLmdldF90ZXh0KHN0cmlwPVRydWUpIGlmIHJlbWFyayBlbHNlICIi",
+"LAogICAgICAgICAgICB9KQogICAgaWYgbm90IHZvZHM6CiAgICAgICAgdm9kcyA9IG1hY2Ntc19wYXJz",
+"ZV9saXN0KHNpdGUsIGh0bWwpCiAgICByZXR1cm4gdm9kcwoKCmRlZiBtYWNjbXNfZGV0YWlsX3BhbnMo",
+"c2l0ZSwgZGV0YWlsX3VybCk6CiAgICBodG1sID0gaHR0cF9nZXQoc2l0ZVsic2Vzc2lvbiJdLCBfdG9f",
+"ZGV0YWlsX3VybChkZXRhaWxfdXJsKSwgdGltZW91dD0xMCkKICAgIGZvdW5kID0ge30KICAgIGlmIEJl",
+"YXV0aWZ1bFNvdXAgaXMgbm90IE5vbmU6CiAgICAgICAgc291cCA9IEJlYXV0aWZ1bFNvdXAoaHRtbCwg",
+"Imh0bWwucGFyc2VyIikKICAgICAgICBmb3Igcm93IGluIHNvdXAuc2VsZWN0KCIubW9kdWxlLXJvdy10",
+"ZXh0Iik6CiAgICAgICAgICAgIGxpbmtfZWxlbSA9IHJvdy5zZWxlY3Rfb25lKCJbZGF0YS1jbGlwYm9h",
+"cmQtdGV4dF0iKQogICAgICAgICAgICBpZiBsaW5rX2VsZW06CiAgICAgICAgICAgICAgICB1cmwgPSBs",
+"aW5rX2VsZW0uZ2V0KCJkYXRhLWNsaXBib2FyZC10ZXh0IiwgIiIpCiAgICAgICAgICAgICAgICBmb3Ig",
+"bmFtZSwgcnggaW4gUEFOX1JFUzoKICAgICAgICAgICAgICAgICAgICBpZiByeC5zZWFyY2godXJsKToK",
+"ICAgICAgICAgICAgICAgICAgICAgICAgZm91bmQuc2V0ZGVmYXVsdChuYW1lLCBbXSkKICAgICAgICAg",
+"ICAgICAgICAgICAgICAgaWYgdXJsIG5vdCBpbiBmb3VuZFtuYW1lXToKICAgICAgICAgICAgICAgICAg",
+"ICAgICAgICAgIGZvdW5kW25hbWVdLmFwcGVuZCh1cmwpCiAgICBpZiBub3QgZm91bmQ6CiAgICAgICAg",
+"Zm91bmQgPSBfZXh0cmFjdF9wYW5zKGh0bWwpCiAgICByZXR1cm4gZm91bmQsIGh0bWwKCgpkZWYgbWFj",
+"Y21zX2FwaV9saXN0KHNpdGUsIGNhdF9pZCwgcGcpOgogICAgdHJ5OgogICAgICAgIHVybCA9IChmIntz",
+"aXRlWyd1cmwnXX0vaW5kZXgucGhwL2FqYXgvZGF0YT9taWQ9MSZ0aWQ9e3F1b3RlKHN0cihjYXRfaWQp",
+"KX0iCiAgICAgICAgICAgICAgIGYiJnBhZ2U9e3BnfSZsaW1pdD0yMCIpCiAgICAgICAgZGF0YSA9IGpz",
+"b24ubG9hZHMoaHR0cF9nZXQoc2l0ZVsic2Vzc2lvbiJdLCB1cmwsIHRpbWVvdXQ9OCkpCiAgICBleGNl",
+"cHQgRXhjZXB0aW9uOgogICAgICAgIHJldHVybiBbXSwgW10KICAgIGlmIG5vdCBpc2luc3RhbmNlKGRh",
+"dGEsIGRpY3QpIG9yIHN0cihkYXRhLmdldCgiY29kZSIpKSBub3QgaW4gKCIxIiwgIjIwMCIpOgogICAg",
+"ICAgIHJldHVybiBbXSwgW10KICAgIGl0ZW1zID0gZGF0YS5nZXQoImxpc3QiKSBvciBbXQogICAgdm9k",
+"cyA9IFtdCiAgICBmb3IgaXQgaW4gaXRlbXM6CiAgICAgICAgbmFtZSA9IChpdC5nZXQoInZvZF9uYW1l",
+"Iikgb3IgIiIpLnN0cmlwKCkKICAgICAgICBpZiBub3QgbmFtZToKICAgICAgICAgICAgY29udGludWUK",
+"ICAgICAgICBsaW5rID0gaXQuZ2V0KCJkZXRhaWxfbGluayIpIG9yICIiCiAgICAgICAgaWYgbm90IGxp",
+"bms6CiAgICAgICAgICAgIHZpZCA9IGl0LmdldCgidm9kX2lkIikKICAgICAgICAgICAgbGluayA9IGYi",
+"L2luZGV4LnBocC92b2QvZGV0YWlsL2lkL3t2aWR9Lmh0bWwiIGlmIHZpZCBlbHNlICIiCiAgICAgICAg",
+"aWYgbm90IGxpbms6CiAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgcGljID0gaXQuZ2V0KCJ2b2Rf",
+"cGljIikgb3IgIiIKICAgICAgICBpZiBwaWMgYW5kIG5vdCBwaWMuc3RhcnRzd2l0aCgiaHR0cCIpOgog",
+"ICAgICAgICAgICBwaWMgPSBfYWJzKHNpdGVbInVybCJdLCBwaWMpCiAgICAgICAgdm9kcy5hcHBlbmQo",
+"eyJ2b2RfaWQiOiBfdG9fZGV0YWlsX3VybChfYWJzKHNpdGVbInVybCJdLCBsaW5rKSksCiAgICAgICAg",
+"ICAgICAgICAgICAgICJ2b2RfbmFtZSI6IG5hbWUsCiAgICAgICAgICAgICAgICAgICAgICJ2b2RfcGlj",
+"IjogcGljLAogICAgICAgICAgICAgICAgICAgICAidm9kX3JlbWFya3MiOiBpdC5nZXQoInZvZF9yZW1h",
+"cmtzIikgb3IgKGl0LmdldCgidm9kX3RpbWUiKSBvciAiIilbOjEwXX0pCiAgICByZXR1cm4gdm9kcywg",
+"aXRlbXMKCgpkZWYgX21hY2Ntc19hcGlfbWF0Y2goaXRlbXMsIGNhdF9pZCk6CiAgICBpZiBsZW4oaXRl",
+"bXMpIDwgMzoKICAgICAgICByZXR1cm4gRmFsc2UKICAgIHdhbnQgPSBzdHIoY2F0X2lkKQogICAgaGl0",
+"ID0gMAogICAgZm9yIGl0IGluIGl0ZW1zOgogICAgICAgIGlmIHN0cihpdC5nZXQoInR5cGVfaWQiKSkg",
+"PT0gd2FudCBvciBzdHIoaXQuZ2V0KCJ0eXBlX2lkXzEiKSkgPT0gd2FudDoKICAgICAgICAgICAgaGl0",
+"ICs9IDEKICAgIHJldHVybiBoaXQgPj0gbGVuKGl0ZW1zKSAqIDAuOQoKCmRlZiBtYWNjbXNfY2F0ZWdv",
+"cnkoc2l0ZSwgdGlkLCBwZywgZXh0ZW5kKToKICAgIGV4dCA9IGRpY3QoZXh0ZW5kIG9yIHt9KQogICAg",
+"Y2F0X2lkID0gZXh0LmdldCgiY2F0ZUlkIikgb3IgbWFjY21zX2NhdGVnb3JpZXMoc2l0ZSlbMF1bInYi",
+"XQogICAgaWYgc2l0ZVsidHlwZSJdID09ICJ3ZWJzaGFyZSI6CiAgICAgICAgcmVhbCA9IHJlc29sdmVf",
+"d2Vic2hhcmVfY2F0KHNpdGUsIGNhdF9pZCkKICAgICAgICBpZiByZWFsIGlzIE5vbmU6CiAgICAgICAg",
+"ICAgIHJldHVybiBbXQogICAgICAgIGNhY2hlID0gc2l0ZS5zZXRkZWZhdWx0KCJfYXBpX29rIiwge30p",
+"CiAgICAgICAga2V5ID0gc3RyKHJlYWwpCiAgICAgICAgaWYgY2FjaGUuZ2V0KGtleSkgaXMgbm90IEZh",
+"bHNlOgogICAgICAgICAgICB2b2RzLCByYXcgPSBtYWNjbXNfYXBpX2xpc3Qoc2l0ZSwgcmVhbCwgcGcp",
+"CiAgICAgICAgICAgIGlmIHZvZHMgYW5kIF9tYWNjbXNfYXBpX21hdGNoKHJhdywgcmVhbCk6CiAgICAg",
+"ICAgICAgICAgICBjYWNoZVtrZXldID0gVHJ1ZQogICAgICAgICAgICAgICAgcmV0dXJuIHZvZHMKICAg",
+"ICAgICAgICAgaWYgcGcgPT0gMToKICAgICAgICAgICAgICAgIGNhY2hlW2tleV0gPSBGYWxzZQogICAg",
+"cmV0dXJuIG1hY2Ntc19jYXRlZ29yeV9odG1sKHNpdGUsIHRpZCwgcGcsIGV4dGVuZCkKCgpjbGFzcyBT",
+"cGlkZXIoU3BpZGVyKToKICAgIGRlZiBfX2luaXRfXyhzZWxmKToKICAgICAgICBzZWxmLnNpdGUgPSBO",
+"b25lCiAgICAgICAgc2VsZi5xdWFyayA9IE5vbmUKICAgICAgICBzZWxmLnVjID0gTm9uZQogICAgICAg",
+"IHNlbGYucHJveHkgPSBOb25lCiAgICAgICAgc2VsZi5hY2NlbF9vbiA9IFRydWUKICAgICAgICBzZWxm",
+"LmZhc3RfZmlsdGVyID0gVHJ1ZQogICAgICAgIHNlbGYuX3BsYXlfY2FjaGUgPSB7fQogICAgICAgIHNl",
+"bGYuX3Nsb3dfY2FjaGUgPSB7fQogICAgICAgIHNlbGYuX2xpbmtfY2FjaGUgPSB7fQogICAgICAgIHNl",
+"bGYuX3Byb3h5X29rX2F0ID0gMAoKICAgIGRlZiBnZXREZXBlbmRlbmNlKHNlbGYpOgogICAgICAgIHJl",
+"dHVybiBbXQoKICAgIGRlZiBpbml0KHNlbGYsIGV4dGVuZD0iIik6CiAgICAgICAgdHJ5OgogICAgICAg",
+"ICAgICBleHQgPSBqc29uLmxvYWRzKGV4dGVuZCkgaWYgaXNpbnN0YW5jZShleHRlbmQsIHN0cikgYW5k",
+"IGV4dGVuZCBlbHNlIChleHRlbmQgb3Ige30pCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAg",
+"ICAgICAgZXh0ID0ge30KICAgICAgICBzaXRlID0gZGljdChTSVRFKQogICAgICAgIHNpdGVbInNlc3Np",
+"b24iXSA9IG1ha2Vfc2Vzc2lvbigpCiAgICAgICAgc2l0ZVsidXJsIl0gPSBzaXRlWyJzaXRlIl1bMF0K",
+"ICAgICAgICBjayA9IGV4dC5nZXQoU0lURVsiaWQiXSArICJjb29raWUiLCAiIikKICAgICAgICBpZiBT",
+"SVRFWyJ0eXBlIl0gPT0gImJicyIgYW5kIGNrOgogICAgICAgICAgICBzaXRlWyJleHRyYV9oZWFkZXJz",
+"Il0gPSB7IkNvb2tpZSI6IGNrfQogICAgICAgIHNlbGYuc2l0ZSA9IHNpdGUKICAgICAgICBzZWxmLnF1",
+"YXJrID0gUXVhcmtEcml2ZShleHQuZ2V0KCJxdWFya19jb29raWUiLCAiIikgb3IgZXh0LmdldCgiY29v",
+"a2llIiwgIiIpKQogICAgICAgIHNlbGYudWMgPSBVQ0RyaXZlKGV4dC5nZXQoInVjX2Nvb2tpZSIsICIi",
+"KSkKICAgICAgICBzZWxmLnByb3h5ID0gTG9jYWxTdHJlYW1Qcm94eS5pbnN0YW5jZSgpCiAgICAgICAg",
+"c2VsZi5hY2NlbF9vbiA9IHN0cihleHQuZ2V0KCJhY2NlbCIsICIxIikpLnN0cmlwKCkubG93ZXIoKSBu",
+"b3QgaW4gKCIwIiwgImZhbHNlIiwgIm5vIiwgIm9mZiIpCiAgICAgICAgdHJ5OgogICAgICAgICAgICBz",
+"ZWxmLnByb3h5LnRocmVhZCA9IG1heCgxLCBtaW4oNjQsIGludChleHQuZ2V0KCJhY2NlbF90aHJlYWQi",
+"LCAiMTYiKSBvciAxNikpKQogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgIHNlbGYu",
+"cHJveHkudGhyZWFkID0gMTYKICAgICAgICB0cnk6CiAgICAgICAgICAgIGJsa19rYiA9IGludChleHQu",
+"Z2V0KCJhY2NlbF9ibG9ja19rYiIsICI1MTIiKSBvciA1MTIpCiAgICAgICAgICAgIHNlbGYucHJveHku",
+"YmxvY2sgPSBtYXgoMTI4LCBtaW4oMjA0OCwgYmxrX2tiKSkgPDwgMTAKICAgICAgICBleGNlcHQgRXhj",
+"ZXB0aW9uOgogICAgICAgICAgICBzZWxmLnByb3h5LmJsb2NrID0gNTEyIDw8IDEwCiAgICAgICAgc2Vs",
+"Zi5mYXN0X2ZpbHRlciA9IHN0cihleHQuZ2V0KCJmYXN0IiwgIjEiKSkgPT0gIjEiCiAgICAgICAgc2Vs",
+"Zi5fcGxheV9jYWNoZSA9IHt9CiAgICAgICAgc2VsZi5fc2xvd19jYWNoZSA9IHt9CiAgICAgICAgc2Vs",
+"Zi5fbGlua19jYWNoZSA9IHt9CiAgICAgICAgc2VsZi5fcHJveHlfb2tfYXQgPSAwCgogICAgZGVmIGdl",
+"dE5hbWUoc2VsZik6CiAgICAgICAgcmV0dXJuIFNJVEVbIm5hbWUiXQoKICAgIGRlZiBob21lQ29udGVu",
+"dChzZWxmLCBmaWx0ZXIpOgogICAgICAgIGNsYXNzZXMgPSBbeyJ0eXBlX2lkIjogY1sidiJdLCAidHlw",
+"ZV9uYW1lIjogY1sibiJdfSBmb3IgYyBpbiBGSUxURVJTX1dFQlNIQVJFWyJjYXRlSWQiXV0KICAgICAg",
+"ICByZXMgPSB7ImNsYXNzIjogY2xhc3Nlc30KICAgICAgICBpZiBmaWx0ZXI6CiAgICAgICAgICAgIGYg",
+"PSBGSUxURVJTX1dFQlNIQVJFCiAgICAgICAgICAgIHJvd3MgPSBbeyJrZXkiOiAiY2F0ZUlkIiwgIm5h",
+"bWUiOiAi5YiG57G7IiwgInZhbHVlIjogZlsiY2F0ZUlkIl19LAogICAgICAgICAgICAgICAgICAgIHsi",
+"a2V5IjogImJ5IiwgIm5hbWUiOiAi5o6S5bqPIiwgInZhbHVlIjogZlsiYnkiXX0sCiAgICAgICAgICAg",
+"ICAgICAgICAgeyJrZXkiOiAiY2xhc3MiLCAibmFtZSI6ICLnsbvlnosiLCAidmFsdWUiOiBmWyJjbGFz",
+"cyJdfSwKICAgICAgICAgICAgICAgICAgICB7ImtleSI6ICJhcmVhIiwgIm5hbWUiOiAi5Zyw5Yy6Iiwg",
+"InZhbHVlIjogZlsiYXJlYSJdfSwKICAgICAgICAgICAgICAgICAgICB7ImtleSI6ICJ5ZWFyIiwgIm5h",
+"bWUiOiAi5bm05Lu9IiwgInZhbHVlIjogZlsieWVhciJdfSwKICAgICAgICAgICAgICAgICAgICB7Imtl",
+"eSI6ICJxdWFyayIsICJuYW1lIjogIuWkuOWFiyIsICJ2YWx1ZSI6IFt7Im4iOiAi5LiN6ZmQIiwgInYi",
+"OiAiMCJ9LCB7Im4iOiAi5LuF5aS45YWL5YWN55m7IiwgInYiOiAiMSJ9XX1dCiAgICAgICAgICAgIHJl",
+"c1siZmlsdGVycyJdID0ge2NbInR5cGVfaWQiXTogcm93cyBmb3IgYyBpbiBjbGFzc2VzfQogICAgICAg",
+"IHJldHVybiByZXMKCiAgICBkZWYgaG9tZVZpZGVvQ29udGVudChzZWxmKToKICAgICAgICByZXR1cm4g",
+"eyJsaXN0IjogW119CgogICAgZGVmIGNhdGVnb3J5Q29udGVudChzZWxmLCB0aWQsIHBnLCBmaWx0ZXIs",
+"IGV4dGVuZCk6CiAgICAgICAgcGcgPSBpbnQocGcgb3IgMSkKICAgICAgICBfZW5zdXJlX3VybChzZWxm",
+"LnNpdGUpCiAgICAgICAgZXh0ID0gZGljdChleHRlbmQgb3Ige30pCiAgICAgICAgaWYgc3RyKHRpZCkg",
+"IT0gc3RyKFNJVEVbImlkIl0pIGFuZCBub3QgZXh0LmdldCgiY2F0ZUlkIik6CiAgICAgICAgICAgIGV4",
+"dFsiY2F0ZUlkIl0gPSB0aWQKICAgICAgICB0cnk6CiAgICAgICAgICAgIHZvZHMgPSBtYWNjbXNfY2F0",
+"ZWdvcnkoc2VsZi5zaXRlLCB0aWQsIHBnLCBleHQpCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAg",
+"ICAgICAgICAgdm9kcyA9IFtdCiAgICAgICAgaWYgdm9kcyBhbmQgc3RyKGV4dC5nZXQoInF1YXJrIikp",
+"ID09ICIxIjoKICAgICAgICAgICAgdm9kcyA9IHNlbGYuX3ZlcmlmeV9wYW4odm9kcywgY2hlY2tfcGxh",
+"eT1ub3Qgc2VsZi5mYXN0X2ZpbHRlcikKICAgICAgICBmb3IgdiBpbiB2b2RzOgogICAgICAgICAgICB2",
+"WyJ2b2RfaWQiXSA9IFNJVEVbImlkIl0gKyAiQCIgKyBzdHIodlsidm9kX2lkIl0pCiAgICAgICAgcmV0",
+"dXJuIHsibGlzdCI6IHZvZHMsICJwYWdlIjogcGcsICJwYWdlY291bnQiOiA5OTksICJsaW1pdCI6IDkw",
+"LCAidG90YWwiOiA5OTk5OTl9CgogICAgZGVmIHNlYXJjaENvbnRlbnQoc2VsZiwga2V5LCBxdWljaywg",
+"cGc9IjEiKToKICAgICAgICBwZyA9IGludChwZyBvciAxKQogICAgICAgIF9lbnN1cmVfdXJsKHNlbGYu",
+"c2l0ZSkKICAgICAgICB0cnk6CiAgICAgICAgICAgIHZvZHMgPSBtYWNjbXNfc2VhcmNoKHNlbGYuc2l0",
+"ZSwga2V5LCBwZykKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICB2b2RzID0gW10K",
+"ICAgICAgICBmb3IgdiBpbiB2b2RzOgogICAgICAgICAgICB2WyJ2b2RfaWQiXSA9IFNJVEVbImlkIl0g",
+"KyAiQCIgKyBzdHIodlsidm9kX2lkIl0pCiAgICAgICAgcmV0dXJuIHsibGlzdCI6IHZvZHN9CgogICAg",
+"ZGVmIGRldGFpbENvbnRlbnQoc2VsZiwgYXJyYXkpOgogICAgICAgIGlmIG5vdCBhcnJheToKICAgICAg",
+"ICAgICAgcmV0dXJuIHsibGlzdCI6IFtdfQogICAgICAgIHZvZF9pZCA9IGFycmF5WzBdCiAgICAgICAg",
+"aWYgIkAiIG5vdCBpbiB2b2RfaWQ6CiAgICAgICAgICAgIHBhbnMgPSB7fQogICAgICAgICAgICBmb3Ig",
+"bmFtZSwgcnggaW4gUEFOX1JFUzoKICAgICAgICAgICAgICAgIGlmIHJ4LnNlYXJjaCh2b2RfaWQpOgog",
+"ICAgICAgICAgICAgICAgICAgIHBhbnNbbmFtZV0gPSBbdm9kX2lkXQogICAgICAgICAgICBpZiBub3Qg",
+"cGFuczoKICAgICAgICAgICAgICAgIHJldHVybiB7Imxpc3QiOiBbeyJ2b2RfaWQiOiB2b2RfaWQsICJ2",
+"b2RfbmFtZSI6IHZvZF9pZCwgInZvZF9waWMiOiAiIiwKICAgICAgICAgICAgICAgICAgICAgICAgICAg",
+"ICAgICAgICJ2b2RfcGxheV9mcm9tIjogIuebtOi/niQkJOWXheaOoiQkJOino+aekCIsCiAgICAgICAg",
+"ICAgICAgICAgICAgICAgICAgICAgICAgICAidm9kX3BsYXlfdXJsIjogIuaSreaUviQlcyQkJOaSreaU",
+"viQlcyQkJOaSreaUviQlcyIgJSAodm9kX2lkLCB2b2RfaWQsIHZvZF9pZCl9XX0KICAgICAgICAgICAg",
+"cmV0dXJuIHsibGlzdCI6IFtzZWxmLl9idWlsZF92b2Qodm9kX2lkLCB2b2RfaWQsICIiLCAiIiwgcGFu",
+"cyldfQogICAgICAgIF8sIHJlYWxfaWQgPSB2b2RfaWQuc3BsaXQoIkAiLCAxKQogICAgICAgIF9lbnN1",
+"cmVfdXJsKHNlbGYuc2l0ZSkKICAgICAgICB0cnk6CiAgICAgICAgICAgIHBhbnMsIHJhd19odG1sID0g",
+"bWFjY21zX2RldGFpbF9wYW5zKHNlbGYuc2l0ZSwgcmVhbF9pZCkKICAgICAgICAgICAgc291cCA9IEJl",
+"YXV0aWZ1bFNvdXAocmF3X2h0bWwsICJodG1sLnBhcnNlciIpIGlmIEJlYXV0aWZ1bFNvdXAgZWxzZSBO",
+"b25lCiAgICAgICAgICAgIHRpdGxlID0gKHNvdXAuc2VsZWN0X29uZSgiaDEiKSBvciBzb3VwLnNlbGVj",
+"dF9vbmUoInRpdGxlIikpLmdldF90ZXh0KHN0cmlwPVRydWUpIGlmIHNvdXAgZWxzZSAiIgogICAgICAg",
+"ICAgICBwaWMgPSAiIgogICAgICAgICAgICBjb250ZW50ID0gIiIKICAgICAgICAgICAgaWYgc291cDoK",
+"ICAgICAgICAgICAgICAgIGltZyA9IHNvdXAuc2VsZWN0X29uZSgiLm1vZHVsZS1pdGVtLXBpYyBpbWci",
+"KSBvciBzb3VwLnNlbGVjdF9vbmUoIi52aWRlby1jb3ZlciBpbWciKQogICAgICAgICAgICAgICAgaWYg",
+"aW1nOgogICAgICAgICAgICAgICAgICAgIHBpYyA9IGltZy5nZXQoImRhdGEtc3JjIikgb3IgaW1nLmdl",
+"dCgic3JjIiwgIiIpCiAgICAgICAgICAgICAgICBpbmZvID0gc291cC5zZWxlY3Rfb25lKCIubW9kdWxl",
+"LWluZm8taW50cm9kdWN0aW9uLWNvbnRlbnQiKSBvciBzb3VwLnNlbGVjdF9vbmUoIi52b2RfY29udGVu",
+"dCIpCiAgICAgICAgICAgICAgICBjb250ZW50ID0gaW5mby5nZXRfdGV4dChzdHJpcD1UcnVlKSBpZiBp",
+"bmZvIGVsc2UgIiIKICAgICAgICAgICAgaWYgbm90IHBhbnM6CiAgICAgICAgICAgICAgICByZXR1cm4g",
+"eyJsaXN0IjogW3sidm9kX2lkIjogdm9kX2lkLCAidm9kX25hbWUiOiB0aXRsZSBvciBTSVRFWyJpZCJd",
+"LAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgInZvZF9wbGF5X2Zyb20iOiAi5o+Q56S6",
+"IiwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICJ2b2RfcGxheV91cmwiOiAi5pyq5om+",
+"5Yiw5aS45YWL572R55uY6ZO+5o6lJG5vbmUifV19CiAgICAgICAgICAgIHJldHVybiB7Imxpc3QiOiBb",
+"c2VsZi5fYnVpbGRfdm9kKHZvZF9pZCwgdGl0bGUsIHBpYywgY29udGVudCwgcGFucyldfQogICAgICAg",
+"IGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgIHJldHVybiB7Imxpc3QiOiBbXX0KCiAgICBkZWYg",
+"X3ZvZF9wYW5fbGlua3Moc2VsZiwgcmVhbF9pZCk6CiAgICAgICAgZW50ID0gc2VsZi5fbGlua19jYWNo",
+"ZS5nZXQocmVhbF9pZCkKICAgICAgICBpZiBlbnQgYW5kIHRpbWUudGltZSgpIC0gZW50WzFdIDwgMTgw",
+"MDoKICAgICAgICAgICAgcmV0dXJuIGVudFswXQogICAgICAgIHRyeToKICAgICAgICAgICAgcGFucywg",
+"XyA9IG1hY2Ntc19kZXRhaWxfcGFucyhzZWxmLnNpdGUsIHJlYWxfaWQpCiAgICAgICAgICAgIGxpbmtz",
+"ID0gcGFucy5nZXQoIuWkuOWFiyIpIG9yIFtdCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAg",
+"ICAgICAgbGlua3MgPSBbXQogICAgICAgIHNlbGYuX2xpbmtfY2FjaGVbcmVhbF9pZF0gPSAobGlua3Ms",
+"IHRpbWUudGltZSgpKQogICAgICAgIHJldHVybiBsaW5rcwoKICAgIGRlZiBfcXVhcmtfcGxheWFibGUo",
+"c2VsZiwgdXJsKToKICAgICAgICBlbnQgPSBzZWxmLl9wbGF5X2NhY2hlLmdldCh1cmwpCiAgICAgICAg",
+"aWYgZW50IGFuZCB0aW1lLnRpbWUoKSAtIGVudFsxXSA8IChlbnRbMl0gaWYgbGVuKGVudCkgPiAyIGVs",
+"c2UgNiAqIDM2MDApOgogICAgICAgICAgICByZXR1cm4gZW50WzBdCiAgICAgICAgb2sgPSBGYWxzZQog",
+"ICAgICAgIHRyeToKICAgICAgICAgICAgaXRlbXMgPSBzZWxmLnF1YXJrLmxpc3RfdmlkZW9zKHVybCwg",
+"bGltaXQ9MSkKICAgICAgICAgICAgaWYgaXRlbXM6CiAgICAgICAgICAgICAgICBpdCA9IGl0ZW1zWzBd",
+"CiAgICAgICAgICAgICAgICBkbCA9IHNlbGYucXVhcmsuZG93bmxvYWRfdXJsX2Fub24oaXRbInB3ZF9p",
+"ZCJdLCBpdFsiZmlkIl0sIGl0WyJzaGFyZV9maWRfdG9rZW4iXSkKICAgICAgICAgICAgICAgIG9rID0g",
+"Ym9vbChkbCkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICBvayA9IEZhbHNlCiAg",
+"ICAgICAgc2VsZi5fcGxheV9jYWNoZVt1cmxdID0gKG9rLCB0aW1lLnRpbWUoKSwgNiAqIDM2MDAgaWYg",
+"b2sgZWxzZSA2MDApCiAgICAgICAgcmV0dXJuIG9rCgogICAgZGVmIF92ZXJpZnlfcGFuKHNlbGYsIHZv",
+"ZHMsIGNoZWNrX3BsYXk9VHJ1ZSk6CiAgICAgICAgZGVmIHdvcmsodik6CiAgICAgICAgICAgIGxpbmtz",
+"ID0gc2VsZi5fdm9kX3Bhbl9saW5rcyh2WyJ2b2RfaWQiXSkKICAgICAgICAgICAgaWYgbm90IGxpbmtz",
+"OgogICAgICAgICAgICAgICAgcmV0dXJuIEZhbHNlCiAgICAgICAgICAgIGlmIG5vdCBjaGVja19wbGF5",
+"OgogICAgICAgICAgICAgICAgcmV0dXJuIFRydWUKICAgICAgICAgICAgZm9yIHUgaW4gbGlua3NbOjJd",
+"OgogICAgICAgICAgICAgICAgaWYgc2VsZi5fcXVhcmtfcGxheWFibGUodSk6CiAgICAgICAgICAgICAg",
+"ICAgICAgcmV0dXJuIFRydWUKICAgICAgICAgICAgcmV0dXJuIEZhbHNlCiAgICAgICAgd2l0aCBUaHJl",
+"YWRQb29sRXhlY3V0b3IobWF4X3dvcmtlcnM9MTYpIGFzIGV4OgogICAgICAgICAgICBrZWVwID0gbGlz",
+"dChleC5tYXAod29yaywgdm9kcykpCiAgICAgICAgcmV0dXJuIFt2IGZvciB2LCBrIGluIHppcCh2b2Rz",
+"LCBrZWVwKSBpZiBrXQoKICAgIGRlZiBpc1ZpZGVvRm9ybWF0KHNlbGYsIHVybCk6CiAgICAgICAgcmV0",
+"dXJuIHVybC5sb3dlcigpLmVuZHN3aXRoKFZJREVPX0VYVCkKCiAgICBkZWYgbWFudWFsVmlkZW9DaGVj",
+"ayhzZWxmKToKICAgICAgICByZXR1cm4gRmFsc2UKCiAgICBkZWYgbG9jYWxQcm94eShzZWxmLCBwYXJh",
+"bXMpOgogICAgICAgIHJldHVybiBbXQoKICAgIEBzdGF0aWNtZXRob2QKICAgIGRlZiBfZm10X3NpemUo",
+"c3opOgogICAgICAgIHRyeToKICAgICAgICAgICAgc3ogPSBpbnQoc3ogb3IgMCkKICAgICAgICBleGNl",
+"cHQgRXhjZXB0aW9uOgogICAgICAgICAgICBzeiA9IDAKICAgICAgICBpZiBzeiA+PSAxMDczNzQxODI0",
+"OgogICAgICAgICAgICByZXR1cm4gZiJ7c3ogLyAxMDczNzQxODI0Oi4xZn1HIgogICAgICAgIGlmIHN6",
+"ID4gMDoKICAgICAgICAgICAgcmV0dXJuIGYie3N6IC8gMTA0ODU3NjouMGZ9TSIKICAgICAgICByZXR1",
+"cm4gIiIKCiAgICBkZWYgX2VwX2Rpc3BsYXkoc2VsZiwgZm5hbWUsIGlkeCwgc2l6ZT0wKToKICAgICAg",
+"ICByYXcgPSAoZm5hbWUgb3IgIiIpLnN0cmlwKCkKICAgICAgICBtID0gcmUuc2VhcmNoKHIiXC4obXA0",
+"fG1rdnxhdml8dHN8bTJ0c3xmbHZ8d212fG1vdnxybXZifHJtfHdlYm18bTR2fG1wZ3xtcGVnfGlzb3xt",
+"M3U4KSQiLCByYXcsIHJlLkkpCiAgICAgICAgZXh0ID0gbS5ncm91cCgxKS51cHBlcigpIGlmIG0gZWxz",
+"ZSAiIgogICAgICAgIGJhc2UgPSByYXdbOm0uc3RhcnQoKV0gaWYgbSBlbHNlIHJhdwogICAgICAgIHN6",
+"ID0gc2VsZi5fZm10X3NpemUoc2l6ZSkKICAgICAgICBwYXJ0cyA9IFtiYXNlIG9yIHN0cihpZHgpXQog",
+"ICAgICAgIGlmIHN6OgogICAgICAgICAgICBwYXJ0cy5hcHBlbmQoc3opCiAgICAgICAgaWYgZXh0Ogog",
+"ICAgICAgICAgICBwYXJ0cy5hcHBlbmQoZXh0KQogICAgICAgIHJldHVybiAiIMK3ICIuam9pbihwYXJ0",
+"cykKCiAgICBkZWYgX2J1aWxkX3ZvZChzZWxmLCB2b2RfaWQsIHRpdGxlLCBwaWMsIGNvbnRlbnQsIHBh",
+"bnMpOgogICAgICAgIHBsYXlfZnJvbSwgcGxheV91cmwgPSBbXSwgW10KICAgICAgICBmb3IgcGFuX25h",
+"bWUsIGRyaXZlLCBwcmVmaXgsIGxhYmVsIGluICgKICAgICAgICAgICAgKCLlpLjlhYsiLCBzZWxmLnF1",
+"YXJrLCAiUX4iLCAi5oGS6L2pIiksCiAgICAgICAgICAgICgiVUMiLCBzZWxmLnVjLCAiVX4iLCAi6ZSm",
+"6ZeoIiksCiAgICAgICAgKToKICAgICAgICAgICAgbGluZXMgPSBbXQogICAgICAgICAgICBmb3IgbGlu",
+"ayBpbiBwYW5zLmdldChwYW5fbmFtZSwgW10pOgogICAgICAgICAgICAgICAgdHJ5OgogICAgICAgICAg",
+"ICAgICAgICAgIGl0ZW1zID0gZHJpdmUubGlzdF92aWRlb3MobGluaywgbGltaXQ9NTAwKQogICAgICAg",
+"ICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAgICAgICBpdGVtcyA9IFtdCiAg",
+"ICAgICAgICAgICAgICBpZiBpdGVtczoKICAgICAgICAgICAgICAgICAgICBlcHMgPSBbXQogICAgICAg",
+"ICAgICAgICAgICAgIGZvciBpLCBpdCBpbiBlbnVtZXJhdGUoaXRlbXMpOgogICAgICAgICAgICAgICAg",
+"ICAgICAgICBsYiA9IHNlbGYuX2VwX2Rpc3BsYXkoaXRbImZpbGVfbmFtZSJdLCBpICsgMSwgaXQuZ2V0",
+"KCJzaXplIikpCiAgICAgICAgICAgICAgICAgICAgICAgIGVwcy5hcHBlbmQoZiJ7bGJ9JHtwcmVmaXh9",
+"e2l0WydmaWxlX25hbWUnXX1fX3tpdFsnZmlkJ119K3tpdFsncHdkX2lkJ119IgogICAgICAgICAgICAg",
+"ICAgICAgICAgICAgICAgICAgICAgIGYiK3tpdFsnc2hhcmVfZmlkX3Rva2VuJ119IikKICAgICAgICAg",
+"ICAgICAgICAgICBsaW5lcy5hcHBlbmQoKGxlbihlcHMpLCAiIyIuam9pbihlcHMpKSkKICAgICAgICAg",
+"ICAgZm9yIGksIChjbnQsIHVybHMpIGluIGVudW1lcmF0ZShzb3J0ZWQobGluZXMsIGtleT1sYW1iZGEg",
+"eDogLXhbMF0pKToKICAgICAgICAgICAgICAgIHBsYXlfZnJvbS5hcHBlbmQobGFiZWwpCiAgICAgICAg",
+"ICAgICAgICBwbGF5X3VybC5hcHBlbmQodXJscykKICAgICAgICBpZiBub3QgcGxheV9mcm9tOgogICAg",
+"ICAgICAgICBwbGF5X2Zyb20sIHBsYXlfdXJsID0gWyLmj5DnpLoiXSwgWyLlpLjlhYsvVUPliIbkuqvl",
+"t7LlpLHmlYjmiJbmnKrmib7liLDlj6/nlKjpk77mjqXvvIzor7fov5Tlm57mjaLkuIDmnaEkbm9uZSJd",
+"CiAgICAgICAgcmV0dXJuIHsidm9kX2lkIjogdm9kX2lkLCAidm9kX25hbWUiOiB0aXRsZSwgInZvZF9w",
+"aWMiOiBwaWMsICJ2b2RfY29udGVudCI6IGNvbnRlbnQsCiAgICAgICAgICAgICAgICAidm9kX3BsYXlf",
+"ZnJvbSI6ICIkJCQiLmpvaW4ocGxheV9mcm9tKSwgInZvZF9wbGF5X3VybCI6ICIkJCQiLmpvaW4ocGxh",
+"eV91cmwpfQoKICAgIGRlZiBfc2xvd19saW5rKHNlbGYsIHVybCwgaGVhZGVycywgcHJvYmU9OTgzMDQs",
+"IGJ1ZGdldD0wLjM1KToKICAgICAgICBlbnQgPSBzZWxmLl9zbG93X2NhY2hlLmdldCh1cmwpCiAgICAg",
+"ICAgaWYgZW50IGFuZCB0aW1lLnRpbWUoKSAtIGVudFsxXSA8IDE4MDA6CiAgICAgICAgICAgIHJldHVy",
+"biBlbnRbMF0KICAgICAgICBzbG93ID0gVHJ1ZQogICAgICAgIHRyeToKICAgICAgICAgICAgaCA9IGRp",
+"Y3QoaGVhZGVycykKICAgICAgICAgICAgaFsiUmFuZ2UiXSA9ICJieXRlcz0wLSVkIiAlIChwcm9iZSAt",
+"IDEpCiAgICAgICAgICAgIHQwID0gdGltZS50aW1lKCkKICAgICAgICAgICAgciA9IHJlcXVlc3RzLmdl",
+"dCh1cmwsIGhlYWRlcnM9aCwgc3RyZWFtPVRydWUsIHRpbWVvdXQ9KDYsIDEwKSkKICAgICAgICAgICAg",
+"aWYgci5zdGF0dXNfY29kZSBub3QgaW4gKDIwMCwgMjA2KToKICAgICAgICAgICAgICAgIHRyeToKICAg",
+"ICAgICAgICAgICAgICAgICByLmNsb3NlKCkKICAgICAgICAgICAgICAgIGV4Y2VwdCBFeGNlcHRpb246",
+"CiAgICAgICAgICAgICAgICAgICAgcGFzcwogICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAg",
+"Z290ID0gMAogICAgICAgICAgICAgICAgZm9yIGMgaW4gci5pdGVyX2NvbnRlbnQoMzI3NjgpOgogICAg",
+"ICAgICAgICAgICAgICAgIGlmIG5vdCBjOgogICAgICAgICAgICAgICAgICAgICAgICBjb250aW51ZQog",
+"ICAgICAgICAgICAgICAgICAgIGdvdCArPSBsZW4oYykKICAgICAgICAgICAgICAgICAgICBpZiBnb3Qg",
+"Pj0gcHJvYmU6CiAgICAgICAgICAgICAgICAgICAgICAgIGJyZWFrCiAgICAgICAgICAgICAgICB0cnk6",
+"CiAgICAgICAgICAgICAgICAgICAgci5jbG9zZSgpCiAgICAgICAgICAgICAgICBleGNlcHQgRXhjZXB0",
+"aW9uOgogICAgICAgICAgICAgICAgICAgIHBhc3MKICAgICAgICAgICAgICAgIHNsb3cgPSBnb3QgPiAw",
+"IGFuZCAodGltZS50aW1lKCkgLSB0MCkgPiBidWRnZXQKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgog",
+"ICAgICAgICAgICBwYXNzCiAgICAgICAgc2VsZi5fc2xvd19jYWNoZVt1cmxdID0gKHNsb3csIHRpbWUu",
+"dGltZSgpKQogICAgICAgIHJldHVybiBzbG93CgogICAgZGVmIF9wcm94eV9hbGl2ZShzZWxmLCBzaWQs",
+"IHRpbWVvdXQ9NSk6CiAgICAgICAgaWYgdGltZS50aW1lKCkgLSBnZXRhdHRyKHNlbGYsICJfcHJveHlf",
+"b2tfYXQiLCAwKSA8IDMwMDoKICAgICAgICAgICAgcmV0dXJuIFRydWUKICAgICAgICB0cnk6CiAgICAg",
+"ICAgICAgIHVybCA9ICIlcy9wcm9iZS8lcyIgJSAoc2VsZi5wcm94eS5iYXNlX3VybCgpLCBzaWQpCiAg",
+"ICAgICAgICAgIHMgPSByZXF1ZXN0cy5TZXNzaW9uKCkKICAgICAgICAgICAgcy50cnVzdF9lbnYgPSBG",
+"YWxzZQogICAgICAgICAgICByID0gcy5nZXQodXJsLCB0aW1lb3V0PXRpbWVvdXQsIHN0cmVhbT1UcnVl",
+"KQogICAgICAgICAgICBvayA9IHIuc3RhdHVzX2NvZGUgPT0gMjAwCiAgICAgICAgICAgIHRyeToKICAg",
+"ICAgICAgICAgICAgIHIuY2xvc2UoKQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAg",
+"ICAgICAgICAgcGFzcwogICAgICAgICAgICBpZiBvazoKICAgICAgICAgICAgICAgIHNlbGYuX3Byb3h5",
+"X29rX2F0ID0gdGltZS50aW1lKCkKICAgICAgICAgICAgcmV0dXJuIG9rCiAgICAgICAgZXhjZXB0IEV4",
+"Y2VwdGlvbjoKICAgICAgICAgICAgcmV0dXJuIEZhbHNlCgogICAgZGVmIF9wYW5fZnJlc2hfbGluayhz",
+"ZWxmLCBkcml2ZSwgcHdkX2lkLCBmaWQsIGZpZF90b2tlbj1Ob25lKToKICAgICAgICBpbmZvID0gZHJp",
+"dmUuZG93bmxvYWRfaW5mbyhwd2RfaWQsIGZpZCwgZmlkX3Rva2VuKSBpZiBmaWRfdG9rZW4gZWxzZSB7",
+"fQogICAgICAgIGlmIG5vdCBpbmZvOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBmb3Ig",
+"aXQgaW4gZHJpdmUubGlzdF92aWRlb3MoZHJpdmUuU0hBUkVfQkFTRSArIHB3ZF9pZCwgbGltaXQ9MzAw",
+"KToKICAgICAgICAgICAgICAgICAgICBpZiBpdC5nZXQoImZpZCIpID09IGZpZDoKICAgICAgICAgICAg",
+"ICAgICAgICAgICAgaW5mbyA9IGRyaXZlLmRvd25sb2FkX2luZm8ocHdkX2lkLCBmaWQsIGl0WyJzaGFy",
+"ZV9maWRfdG9rZW4iXSkKICAgICAgICAgICAgICAgICAgICAgICAgYnJlYWsKICAgICAgICAgICAgZXhj",
+"ZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAgIHBhc3MKICAgICAgICBkbCA9IChpbmZvIG9yIHt9",
+"KS5nZXQoInVybCIpIG9yICIiCiAgICAgICAgaWYgbm90IGRsOgogICAgICAgICAgICByZXR1cm4gIiIs",
+"IHt9LCAwCiAgICAgICAgaCA9IChpbmZvIG9yIHt9KS5nZXQoImhlYWRlcnMiKSBvciBkcml2ZS5fY2Ru",
+"X2NsZWFuX2hlYWRlcnMoKQogICAgICAgIHJldHVybiBkbCwgaCwgaW50KChpbmZvIG9yIHt9KS5nZXQo",
+"InNpemUiKSBvciAwKQoKICAgIGRlZiBfcGFuX3BsYXkoc2VsZiwgZHJpdmUsIHB3ZF9pZCwgZmlkLCBm",
+"aWRfdG9rZW4pOgogICAgICAgIGRsLCBoZWFkZXJzLCBzaXplID0gc2VsZi5fcGFuX2ZyZXNoX2xpbmso",
+"ZHJpdmUsIHB3ZF9pZCwgZmlkLCBmaWRfdG9rZW4pCiAgICAgICAgaWYgbm90IGRsOgogICAgICAgICAg",
+"ICByZXR1cm4geyJwYXJzZSI6IDAsICJtc2ciOiBmIntkcml2ZS5OQU1FfeebtOmTvuiOt+WPluWksei0",
+"pe+8jOivt+mHjeivleaIluaNoumbhiJ9CiAgICAgICAgZGlyZWN0ID0geyJwYXJzZSI6IDAsICJ1cmwi",
+"OiBkbCwgImhlYWRlciI6IGhlYWRlcnN9CiAgICAgICAgaWYgbm90IHNlbGYuYWNjZWxfb24gb3IgIi5t",
+"M3U4IiBpbiBkbC5sb3dlcigpOgogICAgICAgICAgICByZXR1cm4gZGlyZWN0CiAgICAgICAgdHJ5Ogog",
+"ICAgICAgICAgICBpZiBkcml2ZS5jb29raWUgYW5kIG5vdCBzZWxmLl9zbG93X2xpbmsoZGwsIGhlYWRl",
+"cnMpOgogICAgICAgICAgICAgICAgcmV0dXJuIGRpcmVjdAogICAgICAgICAgICByZWZyZXNoID0gbGFt",
+"YmRhOiBzZWxmLl9wYW5fZnJlc2hfbGluayhkcml2ZSwgcHdkX2lkLCBmaWQpWzoyXQogICAgICAgICAg",
+"ICBzaWQgPSBzZWxmLnByb3h5LnJlZ2lzdGVyKGRsLCBoZWFkZXJzLCBzaXplLCByZWZyZXNoPXJlZnJl",
+"c2gpCiAgICAgICAgICAgIGlmIG5vdCBzaWQ6CiAgICAgICAgICAgICAgICByZXR1cm4gZGlyZWN0CiAg",
+"ICAgICAgICAgIGlmIG5vdCBzZWxmLl9wcm94eV9hbGl2ZShzaWQpOgogICAgICAgICAgICAgICAgcmV0",
+"dXJuIGRpcmVjdAogICAgICAgICAgICByZXR1cm4geyJwYXJzZSI6IDAsICJ1cmwiOiAiJXMvcy8lcyIg",
+"JSAoc2VsZi5wcm94eS5iYXNlX3VybCgpLCBzaWQpLAogICAgICAgICAgICAgICAgICAgICJoZWFkZXIi",
+"OiB7IlVzZXItQWdlbnQiOiBoZWFkZXJzLmdldCgiVXNlci1BZ2VudCIsIEdVRVNUX1VBKX19CiAgICAg",
+"ICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgcmV0dXJuIGRpcmVjdAoKICAgIGRlZiBwbGF5",
+"ZXJDb250ZW50KHNlbGYsIGZsYWcsIHBsYXlfaWQsIHZpcEZsYWdzKToKICAgICAgICBpZiBmbGFnID09",
+"ICLnm7Tov54iOgogICAgICAgICAgICByZXR1cm4geyJwYXJzZSI6IDAsICJ1cmwiOiBwbGF5X2lkfQog",
+"ICAgICAgIGlmIGZsYWcgPT0gIuWXheaOoiI6CiAgICAgICAgICAgIHJldHVybiB7InBhcnNlIjogMSwg",
+"InVybCI6IHBsYXlfaWR9CiAgICAgICAgaWYgZmxhZyA9PSAi6Kej5p6QIjoKICAgICAgICAgICAgcmV0",
+"dXJuIHsicGFyc2UiOiAyLCAiangiOiAxLCAidXJsIjogcGxheV9pZH0KICAgICAgICBpZiBwbGF5X2lk",
+"LnN0YXJ0c3dpdGgoImh0dHAiKToKICAgICAgICAgICAgZm9yIGRyaXZlIGluIChzZWxmLnF1YXJrLCBz",
+"ZWxmLnVjKToKICAgICAgICAgICAgICAgIGlmIGRyaXZlLlNIQVJFX1JFLnNlYXJjaChwbGF5X2lkKToK",
+"ICAgICAgICAgICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAgICAgICAgIGl0ZW1zID0gZHJp",
+"dmUubGlzdF92aWRlb3MocGxheV9pZCkKICAgICAgICAgICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9u",
+"OgogICAgICAgICAgICAgICAgICAgICAgICBpdGVtcyA9IFtdCiAgICAgICAgICAgICAgICAgICAgaWYg",
+"aXRlbXM6CiAgICAgICAgICAgICAgICAgICAgICAgIGl0ID0gaXRlbXNbMF0KICAgICAgICAgICAgICAg",
+"ICAgICAgICAgcmV0dXJuIHNlbGYuX3Bhbl9wbGF5KGRyaXZlLCBpdFsicHdkX2lkIl0sIGl0WyJmaWQi",
+"XSwgaXRbInNoYXJlX2ZpZF90b2tlbiJdKQogICAgICAgICAgICAgICAgICAgIHJldHVybiB7InBhcnNl",
+"IjogMCwgIm1zZyI6IGYie2RyaXZlLk5BTUV95YiG5Lqr6Kej5p6Q5aSx6LSl77yM6K+36YeN6K+VIn0K",
+"ICAgICAgICAgICAgcmV0dXJuIHsicGFyc2UiOiAwLCAibXNnIjogIuS7heaUr+aMgeWkuOWFiy9VQ+WI",
+"huS6q+WFjeeZu+aSreaUviJ9CiAgICAgICAgaWYgcGxheV9pZC5lbmRzd2l0aCgiLmh0bSIpIG9yICLl",
+"iIbkuqskIiBpbiBmbGFnICsgcGxheV9pZCBvciBwbGF5X2lkID09ICJub25lIjoKICAgICAgICAgICAg",
+"cmV0dXJuIHsicGFyc2UiOiAwLCAibXNnIjogIuivpeWIhuS6q+ino+aekOWksei0peaIluacquaJvuWI",
+"sOWPr+eUqOWkuOWFiy9VQ+mTvuaOpe+8jOivt+mHjeivleaIluaNoue6v+i3ryJ9CiAgICAgICAgaWYg",
+"cGxheV9pZC5zdGFydHN3aXRoKCgiUX4iLCAiVX4iKSk6CiAgICAgICAgICAgIGRyaXZlID0gc2VsZi5x",
+"dWFyayBpZiBwbGF5X2lkLnN0YXJ0c3dpdGgoIlF+IikgZWxzZSBzZWxmLnVjCiAgICAgICAgICAgIHRy",
+"eToKICAgICAgICAgICAgICAgIHJlc3QgPSBwbGF5X2lkWzI6XQogICAgICAgICAgICAgICAgaGVhZCwg",
+"cHdkX2lkLCBmaWRfdG9rZW4gPSByZXN0LnJzcGxpdCgiKyIsIDIpCiAgICAgICAgICAgICAgICBmaWQg",
+"PSBoZWFkLnNwbGl0KCJfXyIsIDEpWy0xXSBpZiAiX18iIGluIGhlYWQgZWxzZSBoZWFkCiAgICAgICAg",
+"ICAgICAgICByc3QgPSBzZWxmLl9wYW5fcGxheShkcml2ZSwgcHdkX2lkLCBmaWQsIGZpZF90b2tlbikK",
+"ICAgICAgICAgICAgICAgIGlmIHJzdC5nZXQoInVybCIpOgogICAgICAgICAgICAgICAgICAgIHJldHVy",
+"biByc3QKICAgICAgICAgICAgICAgIHJldHVybiB7InBhcnNlIjogMCwgIm1zZyI6IGYie2RyaXZlLk5B",
+"TUV95peg6ZmQ57q/6Lev6I635Y+W5aSx6LSl77yM6K+36YeN6K+V5oiW5o2i6ZuGIn0KICAgICAgICAg",
+"ICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBlOgogICAgICAgICAgICAgICAgcmV0dXJuIHsicGFyc2UiOiAw",
+"LCAibXNnIjogZiJ7ZHJpdmUuTkFNRX3op6PmnpDlpLHotKU6IHtlfSJ9CiAgICAgICAgcmV0dXJuIHsi",
+"cGFyc2UiOiAwLCAibXNnIjogIuaXoOazleivhuWIq+eahOaSreaUvuWcsOWdgCJ9Cgo="
+];exec(__import__('base64').b64decode(''.join(_c)).decode('utf-8'))
