@@ -18,7 +18,7 @@ button:hover{transform:scale(1.05);box-shadow:0 2px 10px rgba(0,0,0,0.15)}
 hr{border:0;border-top:1px solid #eee;margin:16px 0}
 .aes-row{display:flex;gap:16px;margin:8px 0}
 .aes-col{flex:1}
-.main-title{text-align:center;font-size:42px;font-weight:900;padding:16px 0;letter-spacing:4px;background:linear-gradient(90deg,#ff4757,#ffa502,#2ed573,#1e90ff,#a55eea);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent;cursor:pointer;transition:all 0.2s;}
+.main-title{text-align:center;font-size:32px;font-weight:900;padding:16px 0;letter-spacing:2px;background:linear-gradient(90deg,#ff4757,#ffa502,#2ed573,#1e90ff,#a55eea);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent;cursor:pointer;transition:all 0.2s;}
 .main-title:hover{transform:scale(1.03);filter:brightness(1.1);}
 .text-wrap{
   position:relative;
@@ -29,13 +29,20 @@ hr{border:0;border-top:1px solid #eee;margin:16px 0}
 }
 .text-wrap textarea{
   width:100%;
-  min-height:150px;
+  min-height:220px;
   border:none;
   outline:none;
   padding:12px;
   font-size:14px;
   resize:vertical;
 }
+.py-option-row{
+  display:flex;
+  gap:20px;
+  align-items:center;
+  margin:8px 0;
+}
+.py-option-row input:nth-child(3){width:80px;}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/crypto-js@4.2.0/crypto-js.min.js"></script>
@@ -45,6 +52,7 @@ hr{border:0;border-top:1px solid #eee;margin:16px 0}
     <div class="main-title">恒轩工具</div>
 </div>
 <hr>
+
 <div class="card">
 <h3>1. Base64 编解码</h3>
 <input type="file" id="b64FileInput" accept=".txt">
@@ -60,6 +68,7 @@ hr{border:0;border-top:1px solid #eee;margin:16px 0}
   <textarea id="b64Txt"></textarea>
 </div>
 </div>
+
 <div class="card">
 <h3>2. Gzip 编解码</h3>
 <input type="file" id="gzipFileInput" accept=".txt">
@@ -75,6 +84,7 @@ hr{border:0;border-top:1px solid #eee;margin:16px 0}
   <textarea id="gzipTxt"></textarea>
 </div>
 </div>
+
 <div class="card">
 <h3>3. AES 编解码</h3>
 <input type="file" id="aesFileInput" accept=".txt">
@@ -100,11 +110,17 @@ hr{border:0;border-top:1px solid #eee;margin:16px 0}
   <textarea id="aesTxt"></textarea>
 </div>
 </div>
+
 <div class="card">
 <h3>4. Py编解码</h3>
+<div class="py-option-row">
+    <label><input type="radio" name="pyMode" value="plain" checked></label>
+    <label><input type="radio" name="pyMode" value="gzip"></label>
+    <label><input id="pyChunkLen" value="110"></label>
+</div>
 <input type="file" id="pyFileInput" accept=".py,.txt">
 <div class="btns">
-<button class="btn-py" onclick="readPyFile()">读取</button>
+<button class="btn-py" onclick="readPyFile()">读取py</button>
 <button class="btn-py" onclick="pySourceEncode()">加码</button>
 <button class="btn-py" onclick="pySourceDecode()">解码</button>
 <button class="btn-py" onclick="savePyOut()">导出</button>
@@ -115,16 +131,17 @@ hr{border:0;border-top:1px solid #eee;margin:16px 0}
   <textarea id="pyOutTxt"></textarea>
 </div>
 </div>
+
 <div class="card">
 <h3>5. lvDou+编解码</h3>
 <input type="file" id="lvDouFileInput" accept=".txt">
 <div class="aes-row">
     <div class="aes-col">
-        <label>密钥KEY（默认lvDou1234567890）</label>
+        <label>密钥KEY</label>
         <input id="lvDouKey" placeholder="留空使用默认密钥" value="lvDou1234567890">
     </div>
     <div class="aes-col">
-        <label>IV向量（默认lvDou0987654321）</label>
+        <label>IV向量</label>
         <input id="lvDouIv" placeholder="留空使用默认IV" value="lvDou0987654321">
     </div>
 </div>
@@ -140,6 +157,7 @@ hr{border:0;border-top:1px solid #eee;margin:16px 0}
   <textarea id="lvDouTxt"></textarea>
 </div>
 </div>
+
 <script>
 async function copyText(textareaId){
   const el=document.getElementById(textareaId);
@@ -172,6 +190,7 @@ function saveTextToFile(textareaId,fileName="output.txt"){
 }
 function readPyFile(){readTextFile('pyFileInput','pyOutTxt')}
 function savePyOut(){saveTextToFile('pyOutTxt','py_spider_shell.py')}
+
 function encodeUtf8Base64(text){
   const bytes=new TextEncoder().encode(text);
   let binary='';
@@ -183,32 +202,58 @@ function decodeUtf8Base64(b64){
   const bytes=Uint8Array.from([...binary].map(c=>c.charCodeAt(0)));
   return new TextDecoder().decode(bytes);
 }
+
 function pySourceEncode(){
   const src=document.getElementById('pyOutTxt').value;
   if(!src.trim()){alert("源码为空，无法编码");return;}
-  const fullB64=encodeUtf8Base64(src);
-  const chunkSize=80;
+  const mode=document.querySelector('input[name="pyMode"]:checked').value;
+  const chunkSize=parseInt(document.getElementById('pyChunkLen').value||110);
+  let fullB64;
+  let execLine;
+
+  if(mode === "gzip"){
+    const rawBytes=new TextEncoder().encode(src);
+    const zipBytes=pako.gzip(rawBytes);
+    let binStr="";
+    for(let i=0;i<zipBytes.length;i++) binStr+=String.fromCharCode(zipBytes[i]);
+    fullB64=btoa(binStr);
+    execLine = 'exec(__import__(\'zlib\').decompress(__import__(\'base64\').b64decode(\'\'.join(_c))).decode(\'utf-8\'))';
+  }else{
+    fullB64=encodeUtf8Base64(src);
+    execLine = 'exec(__import__(\'base64\').b64decode(\'\'.join(_c)).decode(\'utf-8\'))';
+  }
+
   const chunks=[];
   for(let i=0;i<fullB64.length;i+=chunkSize){
     chunks.push(fullB64.slice(i,i+chunkSize));
   }
   const arrStr=chunks.map(s=>`"${s}"`).join(",\n");
-  document.getElementById('pyOutTxt').value=`_c = [\n${arrStr}\n];exec(__import__('base64').b64decode(''.join(_c)).decode('utf-8'))`;
+  document.getElementById('pyOutTxt').value=`_c = [\n${arrStr}\n];${execLine}`;
 }
+
 function pySourceDecode(){
   const raw=document.getElementById('pyOutTxt').value.trim();
   if(!raw){alert("内容为空，无法解码");return;}
   const m=raw.match(/\[(.*?)\]/s);
-  if(!m){alert("未识别数组壳格式");return;}
+  if(!m){alert("未识别数组壳格式 _c=[...]");return;}
   const items=m[1].match(/"([^"]*)"/g);
-  if(!items){alert("未识别数组元素");return;}
+  if(!items){alert("未识别数组内base64字符串");return;}
   const b64=items.map(s=>s.slice(1,-1)).join("");
+  const useGzip = raw.indexOf("zlib.decompress") !== -1;
   try{
-    document.getElementById('pyOutTxt').value=decodeUtf8Base64(b64);
+    if(useGzip){
+      const binStr=atob(b64);
+      const arr=Uint8Array.from([...binStr].map(c=>c.charCodeAt(0)));
+      const out=pako.ungzip(arr);
+      document.getElementById('pyOutTxt').value=new TextDecoder().decode(out);
+    }else{
+      document.getElementById('pyOutTxt').value=decodeUtf8Base64(b64);
+    }
   }catch(e){
-    alert("解码失败：密文格式不符");
+    alert("解码失败："+e.message);
   }
 }
+
 function readTxtFileToBox(){readTextFile('b64FileInput','b64Txt')}
 function saveBoxToTxt(){saveTextToFile('b64Txt','base64输出.txt')}
 function txtToB64(){const t=document.getElementById('b64Txt').value;document.getElementById('b64Txt').value=btoa(unescape(encodeURIComponent(t)));}
@@ -324,7 +369,7 @@ function lvDouDecrypt(){
     const cipherParams=CryptoJS.lib.CipherParams.create({ciphertext:CryptoJS.enc.Base64.parse(b64Str)});
     const plain=CryptoJS.AES.decrypt(cipherParams,key,{iv,mode:CryptoJS.mode.CBC,padding:CryptoJS.pad.Pkcs7}).toString(CryptoJS.enc.Utf8);
     lvDouTxt.value=plain;
-  }catch(e){alert("解密失败：密文损坏/密钥IV不匹配");}
+  }catch(e){alert("解密失败："+e.message);}
 }
 </script>
 </body>
