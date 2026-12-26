@@ -1,8915 +1,2308 @@
-# -*- coding: utf-8 -*-
-from __future__ import annotations
-import urllib.parse
-import gzip
-import base64
-import binascii
-import bisect
-import hashlib
-import hmac
-import json
-import os
-import lzma
-import random
-import re
-import struct
-import zlib
-import tempfile
-import uuid
-import concurrent.futures
-import threading
-import time
-from collections.abc import Mapping
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlparse
-import requests
-try:
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-except ImportError:
-    hashes = None
-    Cipher = algorithms = modes = None
-try:
-    from Crypto.Cipher import AES as CryptoAES
-except ImportError:
-    CryptoAES = None
-try:
-    from base.spider import Spider as _BaseSpider
-except Exception:
-    try:
-        import sys as _sys
-        _sys.path.append("..")
-        from base.spider import Spider as _BaseSpider
-    except Exception:
-        class _BaseSpider:
-            pass
-
-# FongMi/TVBox 的 Chaquopy 环境未必带 cryptography，多数壳只带 pycryptodome。
-# 统一入口，避免调用点直接依赖某一个库。
-if Cipher is not None:
-    AES_BACKEND = "cryptography"
-elif CryptoAES is not None:
-    AES_BACKEND = "pycryptodome"
-else:
-    AES_BACKEND = "none"
-
-# ===== V51-PATCH-BEGIN (v51 高清链路, from 红果短剧.py v51) =====
-
-
-def _aes_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-    try:
-        from Crypto.Cipher import AES as _A
-        return _A.new(key, _A.MODE_CBC, iv).encrypt(data)
-    except Exception:
-        from cryptography.hazmat.primitives.ciphers import Cipher as _C, algorithms as _AL, modes as _MO
-        e = _C(_AL.AES(key), _MO.CBC(iv)).encryptor()
-        return e.update(data) + e.finalize()
-
-SITE_ORIGIN = "https://hongguoduanju.com"
-WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-V5_PRELOAD_UA = "okhttp/4.12.0"
-V5_SINGLE_UA = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
-V5_TAB_UA_739 = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
-
-_V51_STATE = {"dev": None, "at": 0.0, "fails": 0}
-_V51_LOCK = threading.Lock()
-
-
-def _v51_dev():
-    """并发安全入口：分季探测会多线程取详情，设备注册只允许跑一次。
-
-    未加锁时 12 个线程同时注册会互相挤掉，导致部分季详情为空、分季缺季且变慢。
-    """
-    st = _V51_STATE
-    now = int(time.time() * 1000)
-    if st["dev"] and st["dev"].get("reg") == 1 and now - st["dev"].get("t", 0) < 7200000:
-        return st["dev"]
-    with _V51_LOCK:
-        now = int(time.time() * 1000)
-        if st["dev"] and st["dev"].get("reg") == 1 and now - st["dev"].get("t", 0) < 7200000:
-            return st["dev"]
-        # 注册失败时 30 秒内不再重试，避免并发线程排队重试把详情拖慢
-        if st.get("dev") and st["dev"].get("reg") != 1 and now - st.get("at", 0) < 30000:
-            return st["dev"]
-        dev = _v51_dev_uncached()
-        if dev.get("reg") != 1:
-            st["dev"] = dev
-            st["at"] = now
-        return dev
-
-
-def _v51_dev_uncached():
-    """动态匿名设备注册（sha512+AES 加密 body），2 小时缓存。返回注册设备 dict。"""
-    import uuid, tempfile as _tf
-    now = int(time.time() * 1000)
-    st = _V51_STATE
-    if st["dev"] and st["dev"].get("reg") == 1 and now - st["dev"].get("t", 0) < 7200000:
-        return st["dev"]
-    path = os.path.join(_tf.gettempdir(), "hg_v51_device.json")
-    if not st["dev"] and os.path.exists(path):
-        try:
-            o = json.load(io.open(path, encoding="utf-8"))
-            if o.get("reg") == 1 and o.get("did") and o.get("iid") and now - o.get("t", 0) < 7200000:
-                st["dev"] = o
-                return o
-        except Exception:
-            pass
-    dev = {"did": "", "iid": "", "cdid": str(uuid.uuid4()),
-           "openudid": os.urandom(8).hex(),
-           "pNonce": base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("="),
-           "pStart": now, "t": now, "reg": 0}
-    req_obj = {
-        "magic_tag": "ss_app_log",
-        "header": {
-            "display_name": "红果免费短剧", "update_version_code": 73932, "manifest_version_code": 73932,
-            "app_version_minor": "7.3.9.32", "aid": 8662, "channel": "update_64", "package": "com.phoenix.read",
-            "app_version": "7.3.9.32", "version_code": 73932, "sdk_version": "3.7.0-rc.34-fanqie-xiaoshuo",
-            "sdk_target_version": 29, "git_hash": "3a88f4e", "os": "Android", "os_version": "16", "os_api": 36,
-            "device_model": "25053RT47C", "device_brand": "Redmi", "device_manufacturer": "Redmi",
-            "cpu_abi": "arm64-v8a", "release_build": "b5e187f", "density_dpi": 520, "display_density": "mdpi",
-            "resolution": "1280x2772", "language": "zh", "timezone": 8, "access": "wifi", "not_request_sender": 0,
-            "carrier": "CHINA MOBILE", "mcc_mnc": "46000", "rom": "eng.root.20231116.160340",
-            "rom_version": "W528JS release-keys", "cdid": dev["cdid"],
-            "sig_hash": "56a962410c494bbaf0b58dba20cae56f", "openudid": dev["openudid"],
-            "clientudid": str(uuid.uuid4()), "ipv6_list": [], "region": "CN", "tz_name": "Asia/Shanghai",
-            "tz_offset": 28800, "sim_region": "cn", "sim_serial_number": [], "oaid_may_support": False,
-            "req_id": str(uuid.uuid4()), "device_platform": "android",
-            "custom": {"account_region_src": "fallback", "host_bit": 64, "account_region": "cn", "dragon_device_type": "phone"},
-            "pre_installed_channel": "", "apk_first_install_time": now, "is_system_app": 0,
-            "sdk_flavor": "china", "guest_mode": 0,
-        },
-        "_gen_time": now,
-    }
-    enc = _tt_encrypt_gzip(json.dumps(req_obj, separators=(",", ":")))
-    stub = hashlib.md5(enc).hexdigest().upper()
-    reg_q = "/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1"
-    hdrs = {
-        "User-Agent": "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)",
-        "Accept": "application/json", "Content-Type": "application/octet-stream;tt-data=a",
-        "log-encode-type": "gzip", "x-ss-dp": "8662", "x-ss-req-ticket": str(now),
-        "x-vc-bdturing-sdk-version": "4.0.3.cn", "lc": "101", "sdk-version": "2",
-        "passport-sdk-version": "5051452", "x-neptune": "-8|50:51:59:30:40:47:49:39", "x-ss-stub": stub,
-    }
-    for host in ("https://log5-applog-lf.fqnovel.com", "https://is.snssdk.com"):
-        try:
-            r = _v51_http().post(host + reg_q, headers=hdrs, data=enc, timeout=6, verify=False)
-            if r.status_code == 200 and r.text.startswith("{"):
-                j = r.json()
-                did = str(j.get("device_id_str") or j.get("device_id") or "")
-                iid = str(j.get("install_id_str") or j.get("install_id") or "")
-                if did and did != "0" and iid and iid != "0":
-                    dev["did"], dev["iid"], dev["reg"] = did, iid, 1
-                    break
-        except Exception:
-            continue
-    if dev["reg"] == 1:
-        st["dev"] = dev
-        try:
-            with io.open(path, "w", encoding="utf-8") as f:
-                json.dump(dev, f)
-        except Exception:
-            pass
-    return dev
-
-_V51_HTTP = None
-def _v51_http():
-    """v51 专用会话：禁用环境代理（本机代理会把取流打成 200/0B）。"""
-    global _V51_HTTP
-    if _V51_HTTP is None:
-        s = requests.Session()
-        s.trust_env = False
-        s.verify = False
-        _V51_HTTP = s
-    return _V51_HTTP
-
-def _v51_extract_model(body_text, vid):
-    """兼容 preload/player/video_tab 各种响应结构，挖出 video_model dict。"""
-    try:
-        root = json.loads(body_text)
-    except Exception:
-        return None
-    code = root.get("code", root.get("Code", 0))
-    if isinstance(code, int) and code != 0:
-        return None
-    data = root.get("data")
-    if not isinstance(data, dict):
-        return None
-    entries = data.get("video_model_data") or data.get("1004") or data
-    entry = entries.get(vid) if isinstance(entries, dict) else None
-    if not isinstance(entry, dict) and ("video_model" in data or "video_list" in data):
-        entry = data
-    if not isinstance(entry, dict) and isinstance(entries, dict):
-        for v in entries.values():
-            if isinstance(v, dict) and ("video_model" in v or "video_list" in v):
-                entry = v
-                break
-    if not isinstance(entry, dict):
-        return None
-    raw = entry.get("video_model", entry)
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except Exception:
-            return None
-    return dict(raw) if isinstance(raw, dict) else None
-
-def _v51_preload(vid):
-    """v0.16.36 currentApp profile: 74732 + video_model/v1/ 扁平 payload + field21=369。成功返回 video_model dict，失败 None。"""
-    dev = _v51_dev()
-    if dev.get("reg") != 1:
-        return None
-    now_ms = int(time.time() * 1000)
-    pairs = [
-        ("aid", "8662"), ("app_name", "novelread"), ("version_code", "74732"),
-        ("version_name", "7.4.7.32"), ("update_version_code", "74732"),
-        ("manifest_version_code", "74732"), ("os", "android"), ("ssmix", "a"),
-        ("channel", "update_64"), ("device_platform", "android"),
-        ("device_type", "25053RT47C"), ("device_brand", "Redmi"),
-        ("os_version", "16"), ("os_api", "36"), ("ac", "wifi"),
-        ("language", "zh"), ("host_abi", "arm64-v8a"),
-        ("iid", dev["iid"]), ("cdid", dev["cdid"]), ("device_id", dev["did"]),
-        ("_rticket", str(now_ms)),
-    ]
-    # 0.16.36 MobilePlayback: 单集扁平 payload, device_level=4 / source=4 / platform=1024。
-    # 批量 preload 接口即使同设备可播也可能回空体, 故改用 video_model/v1/。
-    payload = json.dumps({
-        "video_id": vid, "video_id_type": 0, "device_level": 4,
-        "need_all_video_definition": True, "need_mp4_align": False,
-        "use_os_player": False, "video_platform": 1024,
-        "source": 4, "from_video_id": "",
-    }, separators=(",", ":")).encode("utf-8")
-    gz = gzip.compress(payload)
-    for base in (
-        "https://reading.snssdk.com/novel/player/video_model/v1/",
-        "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_model/v1/",
-    ):
-        try:
-            url, sh = _v5_sign_playback(base, pairs, gz, now_ms, dev["pNonce"], dev["pStart"], field21=369)
-            hdrs = {"User-Agent": V5_PRELOAD_UA, "Accept": "application/json", "Content-Encoding": "gzip"}
-            hdrs.update(sh)
-            r = _v51_http().post(url, headers=hdrs, data=gz, timeout=8)
-            if r.status_code == 200 and r.content:
-                model = _v51_extract_model(r.text, vid)
-                if model:
-                    try:
-                        _play_log("v51 v5-model ok %s (%d bytes)" % (vid, len(r.content)))
-                    except Exception:
-                        pass
-                    return model
-        except Exception:
-            continue
-    return None
-
-KDF_SALT = bytes.fromhex(
-    "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
-    "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58"
-)
-
-# ========================== SM3 纯 Python 实现 ==========================
-
-def _rol32(x, n):
-    n &= 31
-    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
-
-
-def _ror32(x, n):
-    n &= 31
-    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
-
-
-def _sm3(data: bytes) -> bytes:
-    iv = [
-        0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
-        0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E,
-    ]
-    bit_len = len(data) * 8
-    msg = bytearray(data)
-    msg.append(0x80)
-    while (len(msg) % 64) != 56:
-        msg.append(0)
-    msg.extend(struct.pack(">Q", bit_len))
-
-    for off in range(0, len(msg), 64):
-        w = list(struct.unpack(">16I", msg[off:off + 64]))
-        for j in range(16, 68):
-            x = w[j - 16] ^ w[j - 9] ^ _rol32(w[j - 3], 15)
-            p1 = x ^ _rol32(x, 15) ^ _rol32(x, 23)
-            w.append((p1 ^ _rol32(w[j - 13], 7) ^ w[j - 6]) & 0xFFFFFFFF)
-        w1 = [(w[j] ^ w[j + 4]) & 0xFFFFFFFF for j in range(64)]
-
-        a, b, c, d, e, f, g, h = iv
-        for j in range(64):
-            t_j = 0x79CC4519 if j < 16 else 0x7A879D8A
-            ss1 = _rol32((_rol32(a, 12) + e + _rol32(t_j, j % 32)) & 0xFFFFFFFF, 7)
-            ss2 = ss1 ^ _rol32(a, 12)
-            if j < 16:
-                ff = a ^ b ^ c
-                gg = e ^ f ^ g
-            else:
-                ff = (a & b) | (a & c) | (b & c)
-                gg = (e & f) | ((~e & 0xFFFFFFFF) & g)
-            tt1 = (ff + d + ss2 + w1[j]) & 0xFFFFFFFF
-            tt2 = (gg + h + ss1 + w[j]) & 0xFFFFFFFF
-            d = c
-            c = _rol32(b, 9)
-            b = a
-            a = tt1
-            h = g
-            g = _rol32(f, 19)
-            f = e
-            e = (tt2 ^ _rol32(tt2, 9) ^ _rol32(tt2, 17)) & 0xFFFFFFFF
-        iv = [
-            iv[0] ^ a, iv[1] ^ b, iv[2] ^ c, iv[3] ^ d,
-            iv[4] ^ e, iv[5] ^ f, iv[6] ^ g, iv[7] ^ h,
-        ]
-    return struct.pack(">8I", *iv)
-
-
-# ========================== v5 签名器（Medusa / Helios / Khronos） ==========================
-
-V5_MAGIC = bytes.fromhex("2d4b4fca49750d433fb5ae2c226dcc56")
-V5_LICENSE = "646637794"
-V5_SIGNKEY = bytes.fromhex("b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d")
-V5_SBOX = bytes.fromhex(
-    "53290fe9e51f316f90f74a7e034d367784ab49237cd0135cdc632c322fd3be0e2624a417ecd9151a7ff64f60730a87f9445ec6ada2f865d22b696c4188f24c0df37b75510b939f6bc2fe6883e68bc8c722181ba0bdb08c9871b50c9a16b46eea8eed20ba4b8a14e0fcf1468dbbef05a93e5a9d7dcf06898635c1fd99f5de287a80c594daaab19b6279fbd75070cb52eb2555c456e39e7839853874e2f0013ac0b64742d8ca10e4b79c955de8b843ce4ed464a6a72ed508091c92e7b3eedd1e1dd12afac321618fa3d65f9167c982f43d66a53c6a1997585b346dbf9672ff37cdbc073b2dae11453304df00815476b2a13fccdb30b957a8acafe127400248591238922563e36406d37a24100b7902a028044e218453c2a399199c9d13dc40c55ba67e502273850ebdc1a2e2188b8f2d9e3cb909b8c46a2a9f4a6dd93007eafa65b7b3a881aa908cc74f0ad76bbbb58617c37012ca05a469fd44e62eecf1e4272ce860c0ae5eadf99b20d8f0234174006f3f110d7657d01645d4eff8f71471cbfe1cb2f52648727bf3c9de55153e031b4d61757db63dbf7782eeafe9018a8891362fb14759ac32bab03b349aeb5a377c5156be4c8dfbe13a684bda39cf836697c894545fe0f2491acea9fc6252f4ff1e0fe72bd2df6e67a7f635e5bcc6d1a5dd951d89960887a18eb40c785cdb1f80ed42299333ab98cdd67f316cd54346585dccd759fb722789b08807cc0fda293f7e5e1819bb0353517020b31d3d00374952bea2c421e862040a9ec892a05b266b7a0d0cc316f483b81af39715657ffe32ad8de0c13077646035236ee5363e5f900e9a7cf850a81cd9960b6df73317226f99eaa6fff15cec34acb98246639b918ab2851466a7cdfc4ad1b52c2ae95a58d3734e47ddd5b7560193f644ef9c408b7dee39b4d6aabf4de761e3252d4c7ba3843187745d55e6a5db05d42b45caed43c0c5d0b64bfa9d94a4a9d8f2f0e1a108dcfd288fd2bc1fc7bd675412138169cb09249875ba3b68cfb11180afae104fc9789571c6dfce02413886796ae21e3c488cc21b9f423a066c2eabf98e2fdeeb5776e4f5d09a515ba58cbbab3e37b09fd4f6d9244df80512e84cd7956be301cf64f1429d58577cc241f3a2c655144f81aaf95a4e108da894b38970561ae9002619fbbac91fa922ed202bfc62cb08e0de2a7f3631435f8b47c8a3c563b4db4071ce74c46da6fa696a9e282d1e825d663b93bfd56c48dce1884bb10fccea063929f746443fd830a4232e53da21a1f2d1bdfebc3a02c10a1b8ad31d04fd616590d272ac737e98eb33af60528716bee78ec0ee8699031177277d9cff32542c67caf5f44591681335ae0e178f3409a7803db83892dde5b9b7f0c750e24aef077badd678a09b850b84ec1597e4963cb5e675df1c0d6fb618496ecd76c35c798325590c2fb27a5e"
-)
-V5_HASHTABLE = [
-    x & 0xFFFFFFFF for x in [
-        -340373585, 128638146, -818837569, -535742209, 1829502207, 1513137086, -1273309640, 873991864,
-        -231478417, -1314552628, -859632185, 1204935505, -715762722, 1890078625, 1464286226, -143719800,
-        738688778, -636630320, -71798932, -37433600, 1753874957, -428423514, -1932119157, 440175886,
-        -857165717, 1792077067, -1605228777, -596530045, 579197809, -709567066, 1936688720, 1700802668,
-        1635574438, -467451522, 172024131, 1414414386, -1998587094, 1902910176, 1279687304, 95566771,
-        -506415002, -1163666248, -1372359469, -1019733424, 386070363, -26369176, -256585912, 1309670328,
-        1923797261, 650459709, -222502666, -1269467775, 1243971549, -1942912350, -1425327226, 1029569300,
-        1326462516, -746892585, 1146027798, -351652911, 1822977902, 2640807, 137919738, 1605596550,
-    ]
-]
-
-
-def _v5_varint(out: bytearray, n: int):
-    while n >= 128:
-        out.append((n & 127) | 128)
-        n >>= 7
-    out.append(n)
-
-
-def _v5_zigzag(n: int) -> int:
-    return (-n * 2 - 1) if n < 0 else (n * 2)
-
-
-def _v5_proto(fields) -> bytes:
-    out = bytearray()
-    for item in fields:
-        tag = item[0]
-        val = item[1]
-        typ = item[2] if len(item) > 2 else "string"
-        if typ == "sint":
-            _v5_varint(out, tag << 3)
-            _v5_varint(out, _v5_zigzag(int(val)))
-        elif typ == "float":
-            _v5_varint(out, (tag << 3) | 5)
-            out.extend(struct.pack("<f", float(val)))
-        else:
-            b = val.encode("utf-8") if isinstance(val, str) else bytes(val)
-            if len(b) > 0:
-                _v5_varint(out, (tag << 3) | 2)
-                _v5_varint(out, len(b))
-                out.extend(b)
-    return bytes(out)
-
-
-def _v5_get_iv(initial: int, data: bytes) -> int:
-    val = initial & 0xFFFFFFFF
-    for i, b in enumerate(data):
-        if (i & 1) == 0:
-            val = ((val >> 4) ^ val ^ ((val << 6) & 0xFFFFFFFF) ^ b) & 0xFFFFFFFF
-        else:
-            val = (~((val >> 7) ^ val ^ (b | ((val << 12) & 0xFFFFFFFF)))) & 0xFFFFFFFF
-    return val
-
-
-def _v5_iv(query_hash: bytes, body_hash: bytes, ts: int) -> int:
-    return _v5_get_iv(_v5_get_iv(_v5_get_iv(0x20230928, query_hash), body_hash), struct.pack("<I", ts & 0xFFFFFFFF))
-
-
-def _v5_sum_md5(data: bytes) -> int:
-    check = 0x20220420
-    for i in range(12):
-        temp = ((check >> (3 if (i & 1) == 0 else 5)) ^ check) & 0xFFFFFFFF
-        if (i & 1) == 0:
-            check = (data[i] ^ ((check << 7) & 0xFFFFFFFF)) & 0xFFFFFFFF
-        else:
-            check = (~(data[i] | ((check << 11) & 0xFFFFFFFF))) & 0xFFFFFFFF
-        check = (check ^ temp) & 0xFFFFFFFF
-    return ((check | 4) ^ 0x01000000) & 0xFFFFFFFF
-
-
-def _v5_hash_f13(query_hash: bytes, body_md5: bytes, ts: int) -> bytes:
-    iv = _v5_iv(query_hash, body_md5, ts)
-    if (iv & 15) != 12:
-        raise ValueError("Unsupported hash branch")
-    iv_v1 = 0x9D4A97C2
-    count = (iv_v1 + ts) & 0xFFFFFFFF
-    tt = [_ror32(V5_HASHTABLE[i], (count + 1) & 255) for i in range(64)]
-    shift = (count + 2) & 7
-    pad = bytes((((b | (b << 8)) >> shift) & 255) for b in (0xFA, 0x45, 0x61, 0xD7))
-    data = query_hash + body_md5 + struct.pack("<I", ts & 0xFFFFFFFF) + pad + bytes.fromhex("00000000000001a0")
-    di = list(struct.unpack(">16I", data))
-    for i in range(112):
-        x, y = di[i + 1], di[i + 14]
-        v = (
-            di[i] + di[i + 9]
-            + (_rol32(x, 14) ^ _rol32(x, 25) ^ (x >> 3))
-            + (_rol32(y, 13) ^ _rol32(y, 15) ^ (y >> 10))
-        ) & 0xFFFFFFFF
-        di.append(v)
-    initial_src = [0x7ABA4FC8, 0x67166507, 0x6403FA00, 0x340F512F, 984304912, 3005047866, 2874125293, 2152413264]
-    initial = [_ror32(x, count) for x in initial_src]
-    d = list(initial)
-    for r in range(96):
-        base = (iv_v1 + r) & 0xFFFFFFFF
-        n1 = (((d[4] ^ d[0]) & d[1]) ^ d[4]) & 0xFFFFFFFF
-        n2 = (_rol32(d[1], 26) ^ _rol32(d[1], 21) ^ _rol32(d[1], 7)) & 0xFFFFFFFF
-        n4 = (di[base & 127] + n1 + n2 + tt[base & 63] + d[6]) & 0xFFFFFFFF
-        n5 = (_rol32(d[3], 30) ^ _rol32(d[3], 19) ^ _rol32(d[3], 10)) & 0xFFFFFFFF
-        n6 = ((d[3] & d[5]) | ((d[3] | d[5]) & d[2])) & 0xFFFFFFFF
-        old = d[7]
-        d.pop(7)
-        d.insert(0, old)
-        d[7] = (n5 + n6 + n4) & 0xFFFFFFFF
-        d[0] = (old + n4) & 0xFFFFFFFF
-    ret = b"".join(struct.pack(">I", (d[q] + initial[q]) & 0xFFFFFFFF) for q in range(8))
-    folded = bytes(ret[f] ^ ret[f + 16] for f in range(16))
-    return folded + struct.pack("<I", (_v5_sum_md5(folded) | 0x20) & 0xFFFFFFFF)
-
-
-def _v5_xmxor(data: bytes, key: bytes) -> bytes:
-    n = len(data)
-    enc = bytearray(n)
-    for i in range(n):
-        at = (i * 4) & 28
-        d0, d1, v = key[at], key[at + 1], data[i]
-        d2 = ((((v << 4) | (v >> 4)) & 255) + d0) & 0xFFFFFFFF
-        d2 = ((~d2) ^ d1) & 0xFFFFFFFF
-        d2 = ((((d2 & 255) << 3) | ((d2 & 255) >> 5)) & 255)
-        d2 = ((d2 + d1) & 255) ^ d0
-        enc[n - i - 1] = (~d2) & 255
-    last = enc[n - 1] ^ enc[n - 2]
-    first = enc[0]
-    enc[0] = ((~last) + first) & 255
-    enc[1] = ((enc[0] ^ enc[n - 1] ^ 254) + enc[1]) & 255
-    enc[2] = (enc[2] + (((last - first) & 255) ^ ((((enc[1] << 3) | (enc[1] >> 5)) & 255)) ^ 2)) & 255
-    for i in range(n - 4):
-        temp = ((((enc[i + 2] << 3) | (enc[i + 2] >> 5)) & 255) ^ enc[i + 1] ^ (i + 3)) & 0xFFFFFFFF
-        enc[i + 3] = ((~temp) + enc[i + 3]) & 255
-    enc[n - 1] ^= enc[n - 2]
-    enc[0] = ((enc[0] ^ enc[1]) + sum(enc[1:])) & 255
-    return bytes(enc)
-
-
-def _v5_aes_encrypt(key_bytes: bytes, ts: int, source: bytes, iv_bytes: bytes) -> bytes:
-    word = ts & 3
-    sbox = V5_SBOX[word * 256:(word + 1) * 256]
-    con = ([2, 0, 3, 1], [1, 3, 2, 0], [3, 2, 1, 0], [2, 3, 1, 0])[word]
-    order = (
-        [0, 9, 14, 15, 4, 13, 2, 7, 8, 1, 6, 3, 12, 5, 10, 11],
-        [0, 9, 14, 11, 4, 13, 2, 3, 8, 1, 6, 15, 12, 5, 10, 7],
-        [0, 9, 14, 3, 4, 13, 2, 15, 8, 1, 6, 11, 12, 5, 10, 7],
-        [0, 9, 14, 15, 4, 13, 2, 3, 8, 1, 6, 11, 12, 5, 10, 7],
-    )[word]
-    initial = (0xBBB5DE72, 0xD4638D5B, 0x92A5F73B, 0x89F8A1C9)[word]
-    le_init = struct.pack("<I", initial)
-    expanded = bytearray(48)
-    for i in range(16):
-        expanded[i] = le_init[i & 3] ^ key_bytes[i]
-    rounds = 8
-    for i in range(4, 12):
-        at = 4 * (i - 1)
-        a, b, c, d = expanded[at], expanded[at + 1], expanded[at + 2], expanded[at + 3]
-        if (i & 3) == 0:
-            # Match JS signed 32-bit right shift for initial
-            signed_init = initial - 0x100000000 if initial >= 0x80000000 else initial
-            t = ((signed_init >> (rounds & 24)) ^ sbox[b]) & 255
-            b, c, d, a = sbox[c], sbox[d], sbox[a], t
-        rounds += 2
-        expanded[at + 4] = a ^ expanded[at - 12]
-        expanded[at + 5] = b ^ expanded[at - 11]
-        expanded[at + 6] = c ^ expanded[at - 10]
-        expanded[at + 7] = d ^ expanded[at - 9]
-    keys = [expanded[k * 4:k * 4 + 4] for k in range(12)]
-
-    def xt(x):
-        return ((x << 1) ^ (0x1B if (x & 128) else 0)) & 255
-
-    def block(val: bytes) -> bytes:
-        rows = [list(val[r * 4:r * 4 + 4]) for r in range(4)]
-
-        def add_con(off):
-            for ri in range(4):
-                for rj in range(4):
-                    rows[ri][rj] ^= keys[off + ri][con[rj]]
-
-        add_con(0)
-        for rnd in (1, 2):
-            for ri in range(4):
-                for rj in range(4):
-                    rows[ri][rj] = sbox[rows[ri][rj]]
-            before = [r[:] for r in rows]
-            for ri in range(4):
-                rows[ri] = before[con[ri]][:]
-            flat = [rows[ri][rj] for ri in range(4) for rj in range(4)]
-            for fi in range(16):
-                rows[fi // 4][fi % 4] = flat[order[fi]]
-            if rnd == 1:
-                for ri in range(4):
-                    old = rows[ri][:]
-                    for rj in range(4):
-                        rows[ri][rj] = old[con[rj]]
-                for ci in range(4):
-                    tt = rows[0][ci] ^ rows[1][ci] ^ rows[2][ci] ^ rows[3][ci]
-                    u = rows[0][ci]
-                    rows[0][ci] ^= tt ^ xt(rows[0][ci] ^ rows[1][ci])
-                    rows[1][ci] ^= tt ^ xt(rows[1][ci] ^ rows[2][ci])
-                    rows[2][ci] ^= tt ^ xt(rows[2][ci] ^ rows[3][ci])
-                    rows[3][ci] ^= tt ^ xt(rows[3][ci] ^ u)
-            add_con(rnd * 4)
-        for ri in range(4):
-            for rj in range(4):
-                rows[ri][rj] ^= keys[4 + ri][rj]
-        return bytes(rows[ri][rj] for ri in range(4) for rj in range(4))
-
-    pt = bytearray(32)
-    wire = (6, 5, 3, 4, 2, 7, 1, 0)
-    compact = (1, 7, 3, 6, 2, 0, 4, 5)
-    for i in range(31):
-        for j in range(8):
-            pt[i] |= (((source[i * 8 + j] >> wire[j]) & 1) << compact[j])
-    pt[31] = 1
-    first = block(bytes(pt[i] ^ iv_bytes[i] for i in range(16)))
-    key = first + block(bytes(pt[16 + i] ^ first[i] for i in range(16)))
-    out = bytearray(source)
-    for i in range(31):
-        for j in range(8):
-            at2 = i * 8 + j
-            out[at2] = (out[at2] & (~(1 << wire[j]) & 255)) | (((key[i] >> compact[j]) & 1) << wire[j])
-    return bytes([key[31]]) + bytes(out)
-
-
-def _v5_medusa(query_str: str, body_bytes, ts: int, who: dict, p_nonce: str, p_start: int, field21: int = 369) -> str:
-    # 对齐 hongguoTV-kotlin v0.16.36 Signer.medusaV5 / V5Constants:
-    # 设备信封扩展到 36 字段(到 field38), flags=ByteArray(8) 全零,
-    # counter block=305/4/694367/1621072674, deviceToken 前置 'A'。
-    # 0.16.36 issue#179: field21=369(zigzag 738); 旧 312 + 4480... flags 对新注册设备回 200/0B。
-    query = _sm3(query_str.encode("utf-8"))
-    body_md5 = hashlib.md5(body_bytes).digest() if body_bytes is not None else bytes(16)
-    f13 = _v5_hash_f13(query, body_md5, ts)
-    flags = bytes(8)  # 0.16.36: ByteArray(8), 旧 4480000000000000 会让新设备回 200/0B
-    version = who["version_name"]
-    # device token: 24 字符 base64url nonce 前置 'A' 补足 25 位
-    _pn = p_nonce or ""
-    device_token = _pn if (len(_pn) == 25 and _pn.startswith("A")) else ("A" + (_pn + "A" * 24)[:24])
-    brand = who.get("device_brand") or "HONOR"
-    dtype = who.get("device_type") or "25053RT47C"
-    os_ver = who.get("os_version") or "16"
-    env_launch = random.randint(100, 120)
-    env_pid = random.randint(10001, 12001)
-    dev_info = _v5_proto([
-        (1, 1, "sint"), (2, 2, "sint"), (3, "8662"), (4, who["device_id"]),
-        (5, device_token), (6, "!noperm!"),
-        (7, -888888, "sint"), (8, -888888, "sint"), (9, 3, "sint"), (10, -888888, "sint"),
-        (11, "!notset!"), (12, "Asia/Shanghai,8"), (13, "zh_CN"), (14, 4, "sint"),
-        (16, 0.0, "float"), (17, 0.0, "float"), (18, 0.0, "float"),
-        (19, 0.0, "float"), (20, 0.0, "float"), (21, 0.0, "float"),
-        (22, os_ver), (23, 41, "sint"), (24, 36, "sint"),
-        (25, p_start, "sint"), (26, p_start, "sint"), (27, p_start, "sint"),
-        (28, int(time.time() * 1000), "sint"), (29, -1, "sint"),
-        (30, dtype), (31, brand), (32, dtype), (33, dtype),
-        (34, brand), (35, brand), (36, brand), (38, 31, "sint"),
-    ])
-    env = _v5_proto([
-        (1, env_launch, "sint"), (2, 247235599, "sint"), (3, 247235596, "sint"),
-        (5, 7, "sint"), (6, "v04.10.03.04-bugfix"), (7, env_pid, "sint"),
-        (8, who["channel"]), (12, dev_info),
-        (13, _v5_proto([(1, ts, "sint"), (2, -2, "sint"), (4, 200, "sint")])),
-        (14, version),
-    ])
-    message = _v5_proto([
-        (1, V5_MAGIC), (2, 5, "sint"), (3, random.getrandbits(32), "sint"),
-        (4, "8662"), (5, who["device_id"]), (6, V5_LICENSE),
-        (7, version), (8, "v04.10.03-ml-android"), (9, 0x040A0300, "sint"),
-        (10, flags), (12, ts, "sint"), (13, f13), (14, query[:6]),
-        (15, _v5_proto([(1, 305, "sint"), (2, 4, "sint"), (3, 694367, "sint"), (5, 1621072674, "sint")])),
-        (16, device_token), (17, ts, "sint"), (20, "none"), (21, field21, "sint"), (23, env),
-        (24, '{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}'),
-    ])
-    nonce = random.getrandbits(32)
-    h = _sm3(V5_SIGNKEY + struct.pack("<I", nonce) + V5_SIGNKEY)
-    high = (nonce >> 16) & 255
-    seed = struct.pack("<I", (~(((high << 11) | (nonce >> 24)) ^ (high >> 5) ^ high)) & 0xFFFFFFFF)
-    transformed = bytearray((flags + _v5_xmxor(message, h))[::-1])
-    for i in range(len(transformed)):
-        transformed[i] ^= seed[(~i) & 3]
-    check = (0x18000001 | ((query[0] & 63) << 14) | ((f13[0] & 63) << 8)) & 0xFFFFFFFF
-    packed = bytes([0xCA]) + struct.pack("<I", random.getrandbits(32)) + struct.pack("<I", check) + bytes(transformed) + bytes([(nonce >> 16) & 255, (nonce >> 24) & 255])
-    encrypted = _v5_aes_encrypt(hashlib.md5(V5_SIGNKEY[:16]).digest(), ts, packed, hashlib.md5(V5_SIGNKEY[16:32]).digest())
-    prefix = bytearray(struct.pack("<I", 5) + V5_MAGIC)
-    ts_le = struct.pack("<I", ts & 0xFFFFFFFF)
-    for i in range(len(prefix)):
-        prefix[i] ^= ts_le[i & 3]
-    return base64.b64encode(bytes(prefix) + bytes([nonce & 255, (nonce >> 8) & 255, 0, 1]) + encrypted).decode("ascii")
-
-
-def _v5_helios(ts: int) -> str:
-    rnd = random.getrandbits(32)
-    rnd_b = struct.pack("<I", rnd)
-    ascii_b = hashlib.md5(rnd_b + b"8662").hexdigest().encode("ascii")
-    words = [struct.unpack("<Q", ascii_b[i * 8:i * 8 + 8])[0] for i in range(4)]
-    table = [words[0]]
-    b0, b8 = words.pop(0), words.pop(0)
-    mask64 = 0xFFFFFFFFFFFFFFFF
-
-    def ror64(v, n):
-        return ((v >> n) | (v << (64 - n))) & mask64
-
-    for j in range(34):
-        x8 = ((ror64(b8, 8) + b0) & mask64) ^ j
-        words.append(x8)
-        x8 = (x8 ^ ror64(b0, 61)) & mask64
-        table.append(x8)
-        b0 = x8
-        b8 = words.pop(0)
-    text = f"{ts}-{V5_LICENSE}-8662".encode("utf-8")
-    pad = 16 - (len(text) % 16)
-    data = text + bytes([pad] * pad)
-    out = bytearray(rnd_b)
-    for at in range(0, len(data), 16):
-        a, b = struct.unpack("<QQ", data[at:at + 16])
-        for k in range(34):
-            b = table[k] ^ ((a + ror64(b, 8)) & mask64)
-            a = b ^ ror64(a, 61)
-        out.extend(struct.pack("<QQ", a, b))
-    return base64.b64encode(bytes(out)).decode("ascii")
-
-
-def _v5_encode_query(pairs) -> str:
-    return "&".join(
-        urllib.parse.quote(str(k), safe=".-_*~") + "=" + urllib.parse.quote(str(v), safe=".-_*~")
-        for k, v in pairs
-    )
-
-
-def _v5_sign_playback(base_url: str, pairs: list, body_bytes, now_ms: int, p_nonce: str, p_start: int, field21: int = 369):
-    ts = now_ms // 1000
-    body_md5 = hashlib.md5(body_bytes).digest() if body_bytes is not None else bytes(16)
-    chosen_q = None
-    for offset in range(1024):
-        ticket = str(now_ms + offset)
-        cur = [(k, ticket if k == "_rticket" else v) for k, v in pairs]
-        q = _v5_encode_query(cur)
-        if (_v5_iv(_sm3(q.encode("utf-8")), body_md5, ts) & 15) == 12:
-            chosen_q = q
-            break
-    if chosen_q is None:
-        raise RuntimeError("v5 sign branch not found")
-    who = {k: v for k, v in pairs}
-    headers = {
-        "x-khronos": str(ts),
-        "x-helios": _v5_helios(ts),
-        "x-medusa": _v5_medusa(chosen_q, body_bytes, ts, who, p_nonce, p_start, field21=field21),
-    }
-    if body_bytes is not None:
-        headers["Content-Type"] = "application/json; charset=utf-8"
-        headers["x-ss-stub"] = body_md5.hex().upper()
-    return f"{base_url}?{chosen_q}", headers
-
-
-# ========================== spade_a 密钥推导（libttmplayer.so:0xc7120） ==========================
-
-
-def _tt_encrypt_gzip(json_str: str) -> bytes:
-    gz = gzip.compress(json_str.encode("utf-8"))
-    rnd = os.urandom(32)
-    h1 = hashlib.sha512(rnd).digest()
-    h2 = hashlib.sha512(h1 + KDF_SALT).digest()
-    body = hashlib.sha512(gz).digest() + gz
-    pad = 16 - (len(body) % 16)
-    padded = body + bytes([pad] * pad)
-    enc = _aes_cbc_encrypt(h2[:16], h2[16:32], padded)
-    return bytes.fromhex("746305100000") + rnd + enc
-
-
-
-
-# ===== V51-PATCH-END =====
-
-class _PureAES128:
-    """纯 Python AES-128，供无 pycryptodome/cryptography 的壳使用。"""
-
-    _S = (
-        99,124,119,123,242,107,111,197,48,1,103,43,254,215,171,118,202,130,201,125,250,89,71,240,
-        173,212,162,175,156,164,114,192,183,253,147,38,54,63,247,204,52,165,229,241,113,216,49,21,
-        4,199,35,195,24,150,5,154,7,18,128,226,235,39,178,117,9,131,44,26,27,110,90,160,82,59,214,
-        179,41,227,47,132,83,209,0,237,32,252,177,91,106,203,190,57,74,76,88,207,208,239,170,251,67,
-        77,51,133,69,249,2,127,80,60,159,168,81,163,64,143,146,157,56,245,188,182,218,33,16,255,243,
-        210,205,12,19,236,95,151,68,23,196,167,126,61,100,93,25,115,96,129,79,220,34,42,144,136,70,
-        238,184,20,222,94,11,219,224,50,58,10,73,6,36,92,194,211,172,98,145,149,228,121,231,200,55,
-        109,141,213,78,169,108,86,244,234,101,122,174,8,186,120,37,46,28,166,180,198,232,221,116,31,
-        75,189,139,138,112,62,181,102,72,3,246,14,97,53,87,185,134,193,29,158,225,248,152,17,105,
-        217,142,148,155,30,135,233,206,85,40,223,140,161,137,13,191,230,66,104,65,153,45,15,176,84,
-        187,22
-    )
-    _RCON = (0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1B,0x36)
-
-    def __init__(self, key: bytes):
-        if len(key) != 16:
-            raise ValueError("AES-128 only")
-        self._rk = self._expand(key)
-
-    def _expand(self, key: bytes):
-        s = self._S
-        w = list(key)
-        for i in range(4, 44):
-            t0, t1, t2, t3 = w[-4], w[-3], w[-2], w[-1]
-            if i % 4 == 0:
-                t0, t1, t2, t3 = s[t1], s[t2], s[t3], s[t0]
-                t0 ^= self._RCON[i // 4]
-            base = (i - 4) * 4
-            w.extend((w[base] ^ t0, w[base + 1] ^ t1, w[base + 2] ^ t2, w[base + 3] ^ t3))
-        return w
-
-    @staticmethod
-    def _xtime(a: int) -> int:
-        return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else ((a << 1) & 0xFF)
-
-    def encrypt_block(self, block: bytes) -> bytes:
-        s = list(block)
-        rk = self._rk
-        for i in range(16):
-            s[i] ^= rk[i]
-        for rnd in range(1, 10):
-            s = [self._S[b] for b in s]
-            s = [s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3],
-                 s[8], s[13], s[2], s[7], s[12], s[1], s[6], s[11]]
-            for c in range(4):
-                i = c * 4
-                a, b, c0, d = s[i], s[i + 1], s[i + 2], s[i + 3]
-                t = a ^ b ^ c0 ^ d
-                u = a
-                a ^= t ^ self._xtime(a ^ b)
-                b ^= t ^ self._xtime(b ^ c0)
-                c0 ^= t ^ self._xtime(c0 ^ d)
-                d ^= t ^ self._xtime(d ^ u)
-                s[i], s[i + 1], s[i + 2], s[i + 3] = a, b, c0, d
-            off = rnd * 16
-            for i in range(16):
-                s[i] ^= rk[off + i]
-        s = [self._S[b] for b in s]
-        s = [s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3],
-             s[8], s[13], s[2], s[7], s[12], s[1], s[6], s[11]]
-        for i in range(16):
-            s[i] ^= rk[160 + i]
-        return bytes(s)
-
-    def decrypt_block(self, block: bytes) -> bytes:
-        def mul(a, b):
-            p = 0
-            for _ in range(8):
-                if b & 1:
-                    p ^= a
-                hi = a & 0x80
-                a = (a << 1) & 0xFF
-                if hi:
-                    a ^= 0x1B
-                b >>= 1
-            return p
-
-        s = list(block)
-        rk = self._rk
-        for i in range(16):
-            s[i] ^= rk[160 + i]
-        for rnd in range(9, 0, -1):
-            s = [s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11],
-                 s[8], s[5], s[2], s[15], s[12], s[9], s[6], s[3]]
-            s = [self._SI[b] for b in s]
-            off = rnd * 16
-            for i in range(16):
-                s[i] ^= rk[off + i]
-            for c in range(4):
-                i = c * 4
-                a, b, c0, d = s[i], s[i + 1], s[i + 2], s[i + 3]
-                s[i] = mul(a, 0x0E) ^ mul(b, 0x0B) ^ mul(c0, 0x0D) ^ mul(d, 0x09)
-                s[i + 1] = mul(a, 0x09) ^ mul(b, 0x0E) ^ mul(c0, 0x0B) ^ mul(d, 0x0D)
-                s[i + 2] = mul(a, 0x0D) ^ mul(b, 0x09) ^ mul(c0, 0x0E) ^ mul(d, 0x0B)
-                s[i + 3] = mul(a, 0x0B) ^ mul(b, 0x0D) ^ mul(c0, 0x09) ^ mul(d, 0x0E)
-        s = [s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11],
-             s[8], s[5], s[2], s[15], s[12], s[9], s[6], s[3]]
-        s = [self._SI[b] for b in s]
-        for i in range(16):
-            s[i] ^= rk[i]
-        return bytes(s)
-
-
-
-_PureAES128._SI = tuple({v: i for i, v in enumerate(_PureAES128._S)}[i] for i in range(256))
-
-
-def _pure_ctr_decrypt(key: bytes, counter: bytes, data: bytes) -> bytes:
-    if not data:
-        return b""
-    if len(counter) < 16:
-        counter = counter.ljust(16, b"\0")
-    else:
-        counter = counter[:16]
-    aes = _PureAES128(key)
-    ctr = int.from_bytes(counter, "big")
-    out = bytearray()
-    for offset in range(0, len(data), 16):
-        ks = aes.encrypt_block(ctr.to_bytes(16, "big"))
-        ctr = (ctr + 1) & ((1 << 128) - 1)
-        chunk = data[offset:offset + 16]
-        out.extend(c ^ k for c, k in zip(chunk, ks))
-    return bytes(out)
-
-
-def _pure_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-    if not data:
-        return b""
-    if len(data) % 16:
-        data = data[: len(data) - (len(data) % 16)]
-    aes = _PureAES128(key)
-    prev = (iv[:16] if len(iv) >= 16 else iv).ljust(16, b"\0")
-    out = bytearray()
-    for i in range(0, len(data), 16):
-        block = data[i:i + 16]
-        dec = aes.decrypt_block(block)
-        out.extend(d ^ p for d, p in zip(dec, prev))
-        prev = block
-    return bytes(out)
-
-
-def _aes_ctr_decrypt(key: bytes, counter: bytes, data: bytes) -> bytes:
-    if not data:
-        return b""
-    if AES_BACKEND == "cryptography":
-        decryptor = Cipher(algorithms.AES(key), modes.CTR(counter)).decryptor()
-        return decryptor.update(data) + decryptor.finalize()
-    if AES_BACKEND == "pycryptodome":
-        cipher = CryptoAES.new(
-            key, CryptoAES.MODE_CTR, nonce=b"", initial_value=counter
-        )
-        return cipher.decrypt(data)
-    return _pure_ctr_decrypt(key, counter, data)
-
-
-def _aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-    if not data:
-        return b""
-    if AES_BACKEND == "cryptography":
-        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-        return decryptor.update(data) + decryptor.finalize()
-    if AES_BACKEND == "pycryptodome":
-        return CryptoAES.new(key, CryptoAES.MODE_CBC, iv).decrypt(data)
-    return _pure_cbc_decrypt(key, iv, data)
-
-
-
-
-# ============ V5 签名内嵌（自 _v5sign.py / _v5_consts.py，tokenize 加 _hgv5_ 前缀避免与老签名冲突）============
-_hgv5_HASH_TABLE = [
-    -340373585, 128638146, -818837569, -535742209, 1829502207, 1513137086, -1273309640, 873991864,
-    -231478417, -1314552628, -859632185, 1204935505, -715762722, 1890078625, 1464286226, -143719800,
-    738688778, -636630320, -71798932, -37433600, 1753874957, -428423514, -1932119157, 440175886,
-    -857165717, 1792077067, -1605228777, -596530045, 579197809, -709567066, 1936688720, 1700802668,
-    1635574438, -467451522, 172024131, 1414414386, -1998587094, 1902910176, 1279687304, 95566771,
-    -506415002, -1163666248, -1372359469, -1019733424, 386070363, -26369176, -256585912, 1309670328,
-    1923797261, 650459709, -222502666, -1269467775, 1243971549, -1942912350, -1425327226, 1029569300,
-    1326462516, -746892585, 1146027798, -351652911, 1822977902, 2640807, 137919738, 1605596550,
-]
-_hgv5_V5_MAGIC = bytes.fromhex('2d4b4fca49750d433fb5ae2c226dcc56')
-_hgv5_V5_SIGN_KEY = bytes.fromhex('b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d')
-_hgv5_V5_SBOX = bytes.fromhex('53290fe9e51f316f90f74a7e034d367784ab49237cd0135cdc632c322fd3be0e2624a417ecd9151a7ff64f60730a87f9445ec6ada2f865d22b696c4188f24c0df37b75510b939f6bc2fe6883e68bc8c722181ba0bdb08c9871b50c9a16b46eea8eed20ba4b8a14e0fcf1468dbbef05a93e5a9d7dcf06898635c1fd99f5de287a80c594daaab19b6279fbd75070cb52eb2555c456e39e7839853874e2f0013ac0b64742d8ca10e4b79c955de8b843ce4ed464a6a72ed508091c92e7b3eedd1e1dd12afac321618fa3d65f9167c982f43d66a53c6a1997585b346dbf9672ff37cdbc073b2dae11453304df00815476b2a13fccdb30b957a8acafe127400248591238922563e36406d37a24100b7902a028044e218453c2a399199c9d13dc40c55ba67e502273850ebdc1a2e2188b8f2d9e3cb909b8c46a2a9f4a6dd93007eafa65b7b3a881aa908cc74f0ad76bbbb58617c37012ca05a469fd44e62eecf1e4272ce860c0ae5eadf99b20d8f0234174006f3f110d7657d01645d4eff8f71471cbfe1cb2f52648727bf3c9de55153e031b4d61757db63dbf7782eeafe9018a8891362fb14759ac32bab03b349aeb5a377c5156be4c8dfbe13a684bda39cf836697c894545fe0f2491acea9fc6252f4ff1e0fe72bd2df6e67a7f635e5bcc6d1a5dd951d89960887a18eb40c785cdb1f80ed42299333ab98cdd67f316cd54346585dccd759fb722789b08807cc0fda293f7e5e1819bb0353517020b31d3d00374952bea2c421e862040a9ec892a05b266b7a0d0cc316f483b81af39715657ffe32ad8de0c13077646035236ee5363e5f900e9a7cf850a81cd9960b6df73317226f99eaa6fff15cec34acb98246639b918ab2851466a7cdfc4ad1b52c2ae95a58d3734e47ddd5b7560193f644ef9c408b7dee39b4d6aabf4de761e3252d4c7ba3843187745d55e6a5db05d42b45caed43c0c5d0b64bfa9d94a4a9d8f2f0e1a108dcfd288fd2bc1fc7bd675412138169cb09249875ba3b68cfb11180afae104fc9789571c6dfce02413886796ae21e3c488cc21b9f423a066c2eabf98e2fdeeb5776e4f5d09a515ba58cbbab3e37b09fd4f6d9244df80512e84cd7956be301cf64f1429d58577cc241f3a2c655144f81aaf95a4e108da894b38970561ae9002619fbbac91fa922ed202bfc62cb08e0de2a7f3631435f8b47c8a3c563b4db4071ce74c46da6fa696a9e282d1e825d663b93bfd56c48dce1884bb10fccea063929f746443fd830a4232e53da21a1f2d1bdfebc3a02c10a1b8ad31d04fd616590d272ac737e98eb33af60528716bee78ec0ee8699031177277d9cff32542c67caf5f44591681335ae0e178f3409a7803db83892dde5b9b7f0c750e24aef077badd678a09b850b84ec1597e4963cb5e675df1c0d6fb618496ecd76c35c798325590c2fb27a5e')
-_hgv5_V5_LICENSE = '646637794'
-
-# -*- coding: utf-8 -*-
-"""MedusaV5 / Helios / Khronos 签名 —— hongguoTV v0.16.5 Signer.kt + AesV3.kt 的 Python 移植。
-
-仅实现 mobileV5=true 的取流签名路径（其他分支见 _player_sign.py）。
-所有 32 位运算严格模拟 Java/Kotlin Int 语义（有符号、ushr 无符号右移）。
-"""
-import hashlib
-import struct
-import time
-
-
-_hgv5_M32 = 0xFFFFFFFF
-_hgv5_M64 = 0xFFFFFFFFFFFFFFFF
-
-
-def _hgv5_i32(x):
-    """转 32 位有符号"""
-    x &= _hgv5_M32
-    return x - 0x100000000 if x >= 0x80000000 else x
-
-
-def _hgv5_u32(x):
-    return x & _hgv5_M32
-
-
-def _hgv5_i64(x):
-    x &= _hgv5_M64
-    return x - 0x10000000000000000 if x >= 0x8000000000000000 else x
-
-
-def _hgv5_ushr(x, n):
-    """Java Int.ushr：无符号右移，结果仍按有符号 32 位解释"""
-    return _hgv5_i32(_hgv5_u32(x) >> (n & 31))
-
-
-def _hgv5_rol(v, n):
-    v = _hgv5_u32(v)
-    n &= 31
-    return _hgv5_i32(((v << n) | (v >> (32 - n))) & _hgv5_M32) if n else _hgv5_i32(v)
-
-
-def _hgv5_ror(v, n):
-    v = _hgv5_u32(v)
-    n &= 31
-    return _hgv5_i32(((v >> n) | (v << (32 - n))) & _hgv5_M32) if n else _hgv5_i32(v)
-
-
-def _hgv5_u8(b):
-    return b & 255
-
-
-def _hgv5_le32(n):
-    return struct.pack("<I", _hgv5_u32(n))
-
-
-def _hgv5_be32(n):
-    return struct.pack(">I", _hgv5_u32(n))
-
-
-def _hgv5_le64(n):
-    return struct.pack("<Q", n & _hgv5_M64)
-
-
-def _hgv5_i32be(b, at):
-    return _hgv5_i32(struct.unpack_from(">I", b, at)[0])
-
-
-def _hgv5_xor_bytes(a, b):
-    return bytes(_hgv5_u8(x) ^ _hgv5_u8(b[i % len(b)]) for i, x in enumerate(a))
-
-
-def _hgv5_digest_md5(b):
-    return hashlib.md5(b).digest()
-
-
-def _hgv5_hx(s):
-    return bytes.fromhex(s)
-
-
-def _hgv5_sm3(data):
-    h = hashlib.new("sm3")
-    h.update(data)
-    return h.digest()
-
-
-def _hgv5_varint(value):
-    out = bytearray()
-    n = u64_ = value & 0xFFFFFFFFFFFFFFFF
-    while n > 127:
-        out.append((n & 127) | 128)
-        n >>= 7
-    out.append(n)
-    return bytes(out)
-
-
-def _hgv5_proto(fields):
-    """fields: list of (tag, value, type); type in {sint,float,string}"""
-    out = bytearray()
-    for fld in fields:
-        tag, value = fld[0], fld[1]
-        typ = fld[2] if len(fld) > 2 else "string"
-        if typ == "sint":
-            n = int(value)
-            out += _hgv5_varint(tag << 3)
-            out += _hgv5_varint((-n * 2 - 1) if n < 0 else (n * 2))
-        elif typ == "float":
-            out += _hgv5_varint((tag << 3) | 5)
-            out += struct.pack("<f", float(value))
-        else:
-            raw = value if isinstance(value, bytes) else str(value).encode("utf-8")
-            if raw:
-                out += _hgv5_varint((tag << 3) | 2)
-                out += _hgv5_varint(len(raw))
-                out += raw
-    return bytes(out)
-
-
-def _hgv5_get_iv(initial, data):
-    value = _hgv5_i32(initial)
-    for idx in range(len(data)):
-        d = _hgv5_u8(data[idx])
-        if idx & 1 == 0:
-            value = _hgv5_i32(_hgv5_ushr(value, 4) ^ value ^ _hgv5_i32(_hgv5_u32(value) << 6) ^ d)
-        else:
-            value = _hgv5_i32(~(_hgv5_ushr(value, 7) ^ value ^ (d | _hgv5_i32(_hgv5_u32(value) << 12))) )
-    return value
-
-
-def _hgv5_iv_of(query, body, ts):
-    # getIv(getIv(getIv(0x20230928, query), body), le32(ts))
-    v = _hgv5_get_iv(0x20230928, query)
-    v = _hgv5_get_iv(v, body)
-    v = _hgv5_get_iv(v, _hgv5_le32(ts))
-    return v
-
-
-def _hgv5_branch(query, body, ts, mobile_v5=True):
-    qb = _hgv5_sm3(query.encode("utf-8"))
-    bb = _hgv5_digest_md5(body) if body is not None else bytes(16)
-    r = _hgv5_u32(_hgv5_iv_of(qb, bb, ts)) & 15
-    if mobile_v5:
-        return 0 if r == 12 else 1
-    return r % 3
-
-
-def _hgv5_sum_md5(data):
-    check = _hgv5_i32(0x20220420)
-    for i in range(12):
-        temp = _hgv5_ushr(check, 3 if i & 1 == 0 else 5) ^ check
-        if i & 1 == 0:
-            check = _hgv5_i32(_hgv5_u8(data[i]) ^ _hgv5_i32(_hgv5_u32(check) << 7))
-        else:
-            check = _hgv5_i32(~(_hgv5_u8(data[i]) | _hgv5_i32(_hgv5_u32(check) << 11)))
-        check = _hgv5_i32(check ^ temp)
-    return _hgv5_i32(_hgv5_i32(_hgv5_u32(check) | 4) ^ 0x1000000)
-
-
-def _hgv5_hash_f13(query, body, ts):
-    """query/body 已是 sm3/md5 后的 32/16 字节。返回 20 字节。"""
-    ivv = _hgv5_iv_of(query, body, ts)
-    assert (_hgv5_u32(ivv) & 15) == 12, "branch not 12: %d" % (_hgv5_u32(ivv) & 15)
-    iv_v1 = _hgv5_i32(0x9d4a97c2)
-    count = _hgv5_i32(iv_v1 + ts)
-    tt = [_hgv5_ror(x, _hgv5_u32(count + 1) & 255) for x in _hgv5_HASH_TABLE]
-    shift = _hgv5_u32(count + 2) & 7
-    pad = bytes([_hgv5_ushr((it | (it << 8)), shift) & 255 for it in (0xfa, 0x45, 0x61, 0xd7)])
-    data = query + body + _hgv5_le32(ts) + pad + _hgv5_hx("00000000000001a0")
-    di = [_hgv5_i32be(data, p) for p in range(0, len(data) - 3, 4)]
-    for i in range(112):
-        x = di[i + 1]
-        y = di[i + 14]
-        val = _hgv5_i32(di[i] + di[i + 9] + (_hgv5_rol(x, 14) ^ _hgv5_rol(x, 25) ^ _hgv5_ushr(x, 3))
-                  + (_hgv5_rol(y, 13) ^ _hgv5_rol(y, 15) ^ _hgv5_ushr(y, 10)))
-        di.append(val)
-    initial = [_hgv5_ror(x, _hgv5_u32(count)) for x in (
-        0x7aba4fc8, 0x67166507, 0x6403fa00, 0x340f512f,
-        984304912, _hgv5_i32(3005047866), _hgv5_i32(2874125293), _hgv5_i32(2152413264))]
-    chosen = [96, 1, 3, 4, 0, 6, 5, 2, 0, 7, 7]
-    d = list(initial)
-    for i in range(chosen[0]):
-        base = _hgv5_i32(iv_v1 + i)
-        n1 = _hgv5_i32((d[chosen[3]] ^ d[chosen[4]]) & d[chosen[1]]) ^ d[chosen[3]]
-        n2 = _hgv5_rol(d[chosen[1]], 26) ^ _hgv5_rol(d[chosen[1]], 21) ^ _hgv5_rol(d[chosen[1]], 7)
-        n4 = _hgv5_i32(di[_hgv5_u32(base) & 127] + n1 + n2 + tt[_hgv5_u32(base) & 63] + d[chosen[5]])
-        n5 = _hgv5_rol(d[chosen[2]], 30) ^ _hgv5_rol(d[chosen[2]], 19) ^ _hgv5_rol(d[chosen[2]], 10)
-        n6 = (d[chosen[2]] & d[chosen[6]]) | ((d[chosen[2]] | d[chosen[6]]) & d[chosen[7]])
-        old = d[chosen[9]]
-        d.insert(0, d.pop(7))
-        d[chosen[10]] = _hgv5_i32(n5 + n6 + n4)
-        d[chosen[8]] = _hgv5_i32(old + n4)
-    ret = b"".join(_hgv5_be32(_hgv5_i32(d[i] + initial[i])) for i in range(8))
-    folded = _hgv5_xor_bytes(ret[:16], ret[16:32])
-    return folded + _hgv5_le32(_hgv5_i32(_hgv5_u32(_hgv5_sum_md5(folded)) | 0x20))
-
-
-def _hgv5_xmxor(data, key):
-    encoded = [0] * len(data)
-    for i in range(len(data)):
-        at = (i * 4) & 28
-        d0, d1, v = _hgv5_u8(key[at]), _hgv5_u8(key[at + 1]), _hgv5_u8(data[i])
-        d2 = ((((v << 4) | (v >> 4)) & 255) + d0) & _hgv5_M32
-        d2 = (~d2) ^ d1
-        d2 = ((((d2 & 255) << 3) | ((d2 & 255) >> 5)) & 255)
-        d2 = (d2 + d1) & 255
-        d2 = (d2 ^ d0) & 255
-        encoded[len(data) - i - 1] = (~d2) & 255
-    last = encoded[-1] ^ encoded[-2]
-    first = encoded[0]
-    encoded[0] = ((~last) + first) & 255
-    encoded[1] = ((encoded[0] ^ encoded[-1] ^ 254) + encoded[1]) & 255
-    encoded[2] = (encoded[2] + ((last - first) ^ ((((encoded[1] << 3) | (encoded[1] >> 5)) & 255)) ^ 2)) & 255
-    for i in range(len(encoded) - 4):
-        temp = ((((encoded[i + 2] << 3) | (encoded[i + 2] >> 5)) & 255) ^ encoded[i + 1] ^ (i + 3))
-        encoded[i + 3] = ((~temp) + encoded[i + 3]) & 255
-    encoded[-1] = encoded[-1] ^ encoded[-2]
-    encoded[0] = ((encoded[0] ^ encoded[1]) + sum(encoded[1:])) & 255
-    return bytes(x & 255 for x in encoded)
-
-
-class _hgv5_AesV3:
-    V5_CON = [
-        [[2, 0, 3, 1], [1, 3, 2, 0], [3, 2, 1, 0], [2, 3, 1, 0]],
-    ]
-    V5_ORDER = [
-        [0, 9, 14, 15, 4, 13, 2, 7, 8, 1, 6, 3, 12, 5, 10, 11],
-        [0, 9, 14, 11, 4, 13, 2, 3, 8, 1, 6, 15, 12, 5, 10, 7],
-        [0, 9, 14, 3, 4, 13, 2, 15, 8, 1, 6, 11, 12, 5, 10, 7],
-        [0, 9, 14, 15, 4, 13, 2, 3, 8, 1, 6, 11, 12, 5, 10, 7],
-    ]
-    V5_INITIAL = [0xbbb5de72, 0xd4638d5b, 0x92a5f73b, 0x89f8a1c9]
-
-    def __init__(self, key, timestamp, v5=True):
-        self.v5 = v5
-        word = _hgv5_u32(timestamp) & 3
-        self.word = word
-        self.box = [_hgv5_u8(x) for x in _hgv5_V5_SBOX[word * 256:(word + 1) * 256]]
-        self.con = self.V5_CON[0][word]
-        self.order = self.V5_ORDER[word]
-        initial = _hgv5_i32(self.V5_INITIAL[word])
-        exp = bytearray(_hgv5_xor_bytes(_hgv5_le32(initial) + _hgv5_le32(initial) + _hgv5_le32(initial) + _hgv5_le32(initial), key))
-        exp += bytes(32)
-        exp = [_hgv5_u8(x) for x in exp]
-        rounds = 8
-        for idx in range(4, 12):
-            at = 4 * (idx - 1)
-            a, b, c, d = exp[at], exp[at + 1], exp[at + 2], exp[at + 3]
-            if idx & 3 == 0:
-                t = (_hgv5_ushr(initial, rounds & 24) ^ self.box[b]) & 255
-                b, c, d, a = self.box[c], self.box[d], self.box[a], t
-            rounds += 2
-            exp[at + 4] = a ^ exp[at - 12]
-            exp[at + 5] = b ^ exp[at - 11]
-            exp[at + 6] = c ^ exp[at - 10]
-            exp[at + 7] = d ^ exp[at - 9]
-        self.keys = [exp[k * 4:k * 4 + 4] for k in range(12)]
-
-    def block(self, value):
-        rows = [[_hgv5_u8(value[i * 4 + j]) for j in range(4)] for i in range(4)]
-        def add_con(offset):
-            for i in range(4):
-                for j in range(4):
-                    rows[i][j] ^= self.keys[offset + i][self.con[j]]
-        add_con(0)
-        for rnd in (1, 2):
-            for i in range(4):
-                for j in range(4):
-                    rows[i][j] = self.box[rows[i][j]]
-            before = [row[:] for row in rows]
-            for i in range(4):
-                rows[i] = before[self.con[i]][:]
-            flat = [x for row in rows for x in row]
-            for k in range(16):
-                rows[k // 4][k % 4] = flat[self.order[k]]
-            if rnd == 1:
-                for i in range(4):
-                    old = rows[i][:]
-                    rows[i] = [old[self.con[t]] for t in range(4)]
-                def xt(x):
-                    return (((x << 1) ^ (0x1b if x & 128 else 0)) & 255)
-                for i in range(4):
-                    t = rows[0][i] ^ rows[1][i] ^ rows[2][i] ^ rows[3][i]
-                    u = rows[0][i]
-                    rows[0][i] ^= t ^ xt(rows[0][i] ^ rows[1][i])
-                    rows[1][i] ^= t ^ xt(rows[1][i] ^ rows[2][i])
-                    rows[2][i] ^= t ^ xt(rows[2][i] ^ rows[3][i])
-                    rows[3][i] ^= t ^ xt(rows[3][i] ^ u)
-            add_con(rnd * 4)
-        for i in range(4):
-            for j in range(4):
-                rows[i][j] ^= self.keys[4 + i][j]
-        return bytes(x & 255 for row in rows for x in row)
-
-    def encrypt(self, source, iv):
-        assert len(source) >= 248
-        plaintext = bytearray(32)
-        wire = [6, 5, 3, 4, 2, 7, 1, 0]
-        compact = [1, 7, 3, 6, 2, 0, 4, 5]
-        for i in range(31):
-            for j in range(8):
-                plaintext[i] |= ((_hgv5_u8(source[i * 8 + j]) >> wire[j]) & 1) << compact[j]
-        plaintext[31] = 1
-        first = self.block(_hgv5_xor_bytes(bytes(plaintext[:16]), iv))
-        key = first + self.block(_hgv5_xor_bytes(bytes(plaintext[16:32]), first))
-        out = bytearray(source)
-        for i in range(31):
-            for j in range(8):
-                at = i * 8 + j
-                out[at] = ((_hgv5_u8(out[at]) & ((1 << wire[j]) ^ _hgv5_M32)) |
-                           (((_hgv5_u8(key[i]) >> compact[j]) & 1) << wire[j])) & 255
-        return bytes([key[-1]]) + bytes(out)
-
-
-def _hgv5_medusa_v5(url, body, ts, device, process_nonce, process_started, rand_fn=None):
-    """url 完整(含query)。body 为 gzip 后字节。device 含 device_id/version_name/channel/os_version/device_type。"""
-    import random as _rnd
-    if rand_fn is None:
-        rand_fn = lambda: _rnd.random()
-    def rand():
-        return _hgv5_i32(int(rand_fn() * 4294967296.0))
-
-    query = _hgv5_sm3(url.split("?", 1)[1].encode("utf-8")) if "?" in url else _hgv5_sm3(b"")
-    body_md5 = _hgv5_digest_md5(body) if body is not None else bytes(16)
-    f13 = _hgv5_hash_f13(query, body_md5, ts)
-    flags = bytes(8)
-    version = device["version_name"]
-    device_info = _hgv5_proto([
-        (1, 1, "sint"), (2, 2, "sint"), (3, "8662"), (4, device["device_id"]),
-        (5, process_nonce), (6, "!noperm!"), (12, "Asia/Shanghai,8"), (13, "zh_CN"),
-        (22, device["os_version"]), (25, process_started, "sint"),
-        (30, device["device_type"]), (31, "HONOR"), (32, device["device_type"]), (34, "HONOR"),
-    ])
-    env = _hgv5_proto([(6, "v04.10.03.04-bugfix"), (8, device["channel"]), (12, device_info), (14, version)])
-    message = _hgv5_proto([
-        (1, _hgv5_V5_MAGIC), (2, 5, "sint"), (3, _hgv5_u32(rand()), "sint"), (4, "8662"),
-        (5, device["device_id"]), (6, _hgv5_V5_LICENSE), (7, version),
-        (8, "v04.10.03-ml-android"), (9, 0x040a0300, "sint"), (10, flags),
-        (12, ts, "sint"), (13, f13), (14, query[:6]),
-        (15, _hgv5_proto([(1, 1, "sint"), (2, 1, "sint"), (3, 1, "sint"), (5, 1, "sint")])),
-        (17, ts, "sint"), (20, "none"), (21, 377, "sint"), (23, env),
-        (24, '{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}'),
-    ])
-    nonce = rand()
-    key = _hgv5_V5_SIGN_KEY
-    hash_ = _hgv5_sm3(key + _hgv5_le32(nonce) + key)
-    high = (_hgv5_ushr(nonce, 16)) & 255
-    seed = _hgv5_le32(_hgv5_i32(~(_hgv5_i32(((_hgv5_i32(high << 11) | _hgv5_ushr(nonce, 24)) ^ _hgv5_ushr(high, 5) ^ high)))))
-    transformed = bytearray((flags + _hgv5_xmxor(message, hash_))[::-1])
-    for i in range(len(transformed)):
-        transformed[i] = _hgv5_u8(transformed[i]) ^ _hgv5_u8(seed[(~i) & 3])
-    check = 0x18000001 | ((query[0] & 63) << 14) | ((f13[0] & 63) << 8)
-    packed = (bytes([0xca]) + _hgv5_le32(rand()) + _hgv5_le32(check) + bytes(transformed)
-              + bytes([_hgv5_u8(_hgv5_ushr(nonce, 16)), _hgv5_u8(_hgv5_ushr(nonce, 24))]))
-    encrypted = _hgv5_AesV3(_hgv5_digest_md5(key[:16]), ts, v5=True).encrypt(
-        packed, _hgv5_digest_md5(key[16:32]))
-    prefix = bytearray(_hgv5_le32(5) + _hgv5_V5_MAGIC)
-    for i in range(len(prefix)):
-        prefix[i] ^= _hgv5_u8(_hgv5_le32(ts)[i & 3])
-    import base64
-    return base64.b64encode(bytes(prefix + bytes([_hgv5_u8(nonce), _hgv5_u8(_hgv5_ushr(nonce, 8)), 0, 1]) + encrypted)).decode()
-
-
-def _hgv5__ror64(x, n):
-    x &= _hgv5_M64
-    n &= 63
-    return ((x >> n) | (x << (64 - n))) & _hgv5_M64 if n else x
-
-
-def _hgv5_helios_v5(ts, license_=_hgv5_V5_LICENSE, random_val=None):
-    """对应 Signer.kt helios()：MD5→34轮ARX→license 646637794。"""
-    import random as _rnd
-    if random_val is None:
-        random_val = _hgv5_i32(int(_rnd.random() * 4294967296.0))
-    ascii_ = _hgv5_digest_md5(_hgv5_le32(random_val) + b"8662").hex().encode()
-    # i64(at, little=true)
-    words = [struct.unpack_from("<q", ascii_, k * 8)[0] for k in range(4)]
-    table = [words[0]]
-    b0 = words[0]
-    b8 = words[1]
-    queue = [words[2], words[3]]
-    for i in range(34):
-        x8 = _hgv5_i64(((_hgv5__ror64(b8 & _hgv5_M64, 8) + (b0 & _hgv5_M64)) & _hgv5_M64) ^ (i & _hgv5_M64))
-        queue.append(x8)
-        x8 = _hgv5_i64((x8 & _hgv5_M64) ^ _hgv5__ror64(b0 & _hgv5_M64, 61))
-        table.append(x8)
-        b0 = x8
-        b8 = queue.pop(0)
-    text = ("%d-%s-8662" % (ts, license_)).encode("utf-8")
-    padding = 16 - len(text) % 16
-    data = text + bytes([padding]) * padding
-    output = _hgv5_le32(random_val)
-    for at in range(0, len(data), 16):
-        a = struct.unpack_from("<q", data, at)[0]
-        b = struct.unpack_from("<q", data, at + 8)[0]
-        for i in range(34):
-            b = _hgv5_i64(table[i] ^ ((a & _hgv5_M64) + _hgv5__ror64(b & _hgv5_M64, 8)))
-            a = _hgv5_i64((b & _hgv5_M64) ^ _hgv5__ror64(a & _hgv5_M64, 61))
-        output += _hgv5_le64(a & _hgv5_M64) + _hgv5_le64(b & _hgv5_M64)
-    import base64
-    return base64.b64encode(output).decode()
-
-
-def _hgv5_sign_playback_v5(base, values, body, now_ms, device, process_nonce, process_started,
-                     rand_fn=None, ticket_max=1024):
-    """返回 (url, headers)。headers 仅 khronos/helios/medusa + ss-stub/content-type。"""
-    ts = _hgv5_i32(_hgv5_u32(now_ms // 1000))
-    for offset in range(ticket_max):
-        ticket = now_ms + offset
-        vals = dict(values)
-        vals["_rticket"] = str(ticket)
-        query = _hgv5_encode(vals)
-        if _hgv5_branch(query, body, ts, True) != 0:
-            continue
-        url = base + "?" + query
-        qsm3 = _hgv5_sm3(query.encode("utf-8"))
-        bmd5 = _hgv5_digest_md5(body) if body is not None else bytes(16)
-        f13 = _hgv5_hash_f13(qsm3, bmd5, ts)
-        med = _hgv5_medusa_v5(url, body, ts, device, process_nonce, process_started, rand_fn)
-        headers = {
-            "x-khronos": str(ts),
-            "x-helios": _hgv5_helios_v5(ts),
-            "x-medusa": med,
-        }
-        if body is not None:
-            headers["Content-Type"] = "application/json; charset=utf-8"
-            headers["x-ss-stub"] = _hgv5_digest_md5(body).hex().upper()
-        return url, headers, query, f13
-    raise RuntimeError("无法生成播放签名")
-
-
-def _hgv5_encode(values):
-    """与 Kotlin Signer.encode 一致：URLEncoder(UTF-8) 后 +=>%20, %7E>~。"""
-    from urllib.parse import quote
-    def enc(s):
-        # quote(safe='') 默认把空格编成 %20，与 Java URLEncoder 后 replace('+','%20') 等价
-        return quote(str(s), safe="").replace("%7E", "~").replace("%7e", "~")
-    return "&".join("%s=%s" % (enc(k), enc(v)) for k, v in values.items())
-# ============ V5 签名内嵌结束 ============
-
-
-
-# ============ V5 取流胶水（适配老变体：content_type 固定 1004）============
-_HGV5_DEVICE = {
-    "device_id": "164306932248411", "iid": "164306932252507",
-    "cdid": "2e6c0bea-a371-494d-ab17-5e7ae7b70021", "version_name": "7.4.3.32",
-    "channel": "vivo_8662_64", "os_version": "12", "device_type": "PGT-AN10",
-}
-_HGV5_V5_UA = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
-_HGV5_BASE = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1"
-_HGV5_CT = 1004  # 该变体只面向真人短剧（原 _video_model 即硬编码 1004）
-
-
-class _HGV5Empty(RuntimeError):
-    pass
-
-
-def _hgv5_gzip(raw: bytes) -> bytes:
-    """Java GZIPOutputStream 等价字节流（mtime=0, OS=255），保证 x-ss-stub 对齐。"""
-    co = zlib.compressobj(6, zlib.DEFLATED, -15)
-    de = co.compress(raw) + co.flush()
-    crc = zlib.crc32(raw) & 0xffffffff
-    return bytes([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 255]) + de + struct.pack("<II", crc, len(raw) & 0xffffffff)
-
-
-def _hgv5_log(line: str) -> None:
-    try:
-        base = os.path.dirname(os.path.abspath(__file__))
-    except NameError:
-        base = os.getcwd()
-    try:
-        with open(os.path.join(base, "hongguo_play.log"), "a", encoding="utf-8") as handle:
-            handle.write("%s %s\n" % (time.strftime("%m-%d %H:%M:%S"), line))
-    except Exception:
-        pass
-
-
-def _hgv5_model_from_response(response) -> dict | None:
-    """从 multi_video_model 响应里挖出 video_model（新旧结构都认）。"""
-    try:
-        payload = _json_response(response)
-    except Exception:
-        return None
-    if not isinstance(payload, Mapping):
-        return None
-    data = payload.get("data") or {}
-    if not isinstance(data, Mapping):
-        return None
-    raw = data.get("video_model")
-    entry = None
-    if raw is None:
-        entry = data.get(_HGV5_BARE)
-        if entry is None:
-            for value in data.values():
-                if isinstance(value, Mapping) and value.get("video_model"):
-                    entry = value; break
-                if isinstance(value, list) and value and isinstance(value[0], Mapping):
-                    entry = value[0]; break
-        raw = entry.get("video_model") if isinstance(entry, Mapping) else None
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            return None
-    return dict(raw) if isinstance(raw, Mapping) else None
-
-
-_HGV5_BARE = ""
-
-
-def _video_model_v5(video_id: str, config=None, ct_hint: int = 0) -> dict:
-    """v0.16.5 MedusaV5 签名直连取流。成功返回 video_model，失败抛异常由上层回落老链路。"""
-    global _HGV5_BARE
-    bare = _text(video_id).split("@")[0].strip()
-    if not bare:
-        raise _HGV5Empty("v5 取流: 缺少 vid")
-    _HGV5_BARE = bare
-    content_type = int(ct_hint) if ct_hint and int(ct_hint) > 0 else _HGV5_CT
-    now = int(time.time() * 1000)
-    values = {
-        "aid": "8662", "app_name": "novelread", "version_code": "74332",
-        "version_name": "7.4.3.32", "channel": "vivo_8662_64",
-        "device_platform": "android", "device_type": "PGT-AN10",
-        "os_version": "12", "update_version_code": "74332",
-        "iid": _HGV5_DEVICE["iid"], "cdid": _HGV5_DEVICE["cdid"],
-        "device_id": _HGV5_DEVICE["device_id"], "_rticket": str(now),
-    }
-    payload = {
-        "biz_param": {
-            "detail_page_version": 0, "device_level": 3,
-            "disable_digg_stat": False, "disable_video_relate_book": False,
-            "need_all_video_definition": True, "need_mp4_align": False,
-            "use_os_player": False, "use_server_dns": False, "video_platform": 1024,
-        },
-        "mixed_video_id_map": {str(content_type): [bare]},
-        "dr_scene": "player",
-    }
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    body = _hgv5_gzip(raw)
-    process_nonce = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
-    url, headers, query, f13 = _hgv5_sign_playback_v5(
-        _HGV5_BASE, values, body, now, dict(_HGV5_DEVICE), process_nonce, now)
-    headers["User-Agent"] = _HGV5_V5_UA
-    headers["Accept"] = "application/json"
-    headers["Content-Encoding"] = "gzip"
-    resp = requests.post(url, headers=headers, data=body, timeout=20)
-    if resp.status_code != 200 or not resp.content:
-        raise _HGV5Empty("v5 取流 HTTP %s / %d 字节" % (resp.status_code, len(resp.content or b"")))
-    model = _hgv5_model_from_response(resp)
-    if not model:
-        raise _HGV5Empty("v5 取流 model 为空")
-    _hgv5_log("v5 signed %s ok (ct=%d, %d bytes)" % (bare, content_type, len(resp.content)))
-    return model
-# ---------------------------------------------------------------- v0.16.11 GET video_tab 兜底
-# 2026-11-21: v5 主接口 POST player/v1 上游已恒回 200+0 字节; 官方 v0.16.11 兜底走
-# GET /reading/bookapi/video_tab/multi_video_model/v1/(严格模式), 真网稳定 5 档 h265_hvc1。
-_HGV5_TAB_HOSTS = (
-    "api5-normal-sinfonlineb.fqnovel.com",
-    "api5-normal-hl.fqnovel.com",
-    "api5-normal-lf.fqnovel.com",
-)
-
-
-def _hgv5_model_tab(video_id: str, ct_hint: int = 0) -> dict:
-    """GET video_tab 严格兜底: code=0 + 精确 vid 行 + video_list 非空。"""
-    bare = _text(video_id).split("@")[0].strip()
-    if not bare:
-        raise _HGV5Empty("v5 tab: 缺少 vid")
-    now = int(time.time() * 1000)
-    values = {
-        "aid": "8662", "app_name": "novelread",
-        "version_code": "73932", "version_name": "7.3.9.32",
-        "channel": "vivo_8662_64", "device_platform": "android",
-        "device_type": "PGT-AN10", "os_version": "12",
-        "manifest_version_code": "73932", "update_version_code": "73932",
-        "pv_player": "73932",
-        "iid": _HGV5_DEVICE["iid"], "cdid": _HGV5_DEVICE["cdid"],
-        "device_id": _HGV5_DEVICE["device_id"],
-        "video_id": bare, "video_id_type": "0", "device_level": "1",
-        "need_all_video_definition": "1", "need_mp4_align": "0",
-        "use_os_player": "0", "video_platform": "1024", "source": "0",
-        "from_video_id": "",
-    }
-    last = ""
-    for host in _HGV5_TAB_HOSTS:
-        base = "https://" + host + "/reading/bookapi/video_tab/multi_video_model/v1/"
-        process_nonce = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
-        try:
-            url, headers, query, f13 = _hgv5_sign_playback_v5(
-                base, values, None, now, dict(_HGV5_DEVICE), process_nonce, now)
-        except Exception as exc:  # noqa: BLE001
-            last = "签名失败: %s" % str(exc)[:60]
-            continue
-        headers["User-Agent"] = _HGV5_V5_UA
-        headers["Accept"] = "application/json; charset=utf-8,application/x-protobuf"
-        try:
-            resp = requests.get(url, headers=headers, timeout=20)
-        except Exception as exc:  # noqa: BLE001
-            last = "网络异常(%s): %s" % (host.split(".")[2], str(exc)[:60])
-            continue
-        if resp.status_code != 200 or not resp.content:
-            last = "%s HTTP %s/%dB" % (host.split(".")[2], resp.status_code,
-                                        len(resp.content or b""))
-            continue
-        try:
-            payload = _json_response(resp)
-            if not isinstance(payload, Mapping):
-                raise ValueError("响应非对象")
-            if payload.get("code", payload.get("Code", -1)) != 0:
-                raise ValueError("code=%s" % payload.get("code"))
-            data = payload.get("data") or {}
-            if not isinstance(data, Mapping):
-                raise ValueError("data 非对象")
-            rows = data.get("video_model_data") or data
-            row = rows.get(bare) if isinstance(rows, Mapping) else None
-            raw_model = row.get("video_model") if isinstance(row, Mapping) else None
-            if isinstance(raw_model, str):
-                raw_model = json.loads(raw_model)
-            if not isinstance(raw_model, Mapping):
-                raise ValueError("video_model 缺失")
-            if not (isinstance(raw_model.get("video_list"), (list, tuple))
-                    and raw_model["video_list"]):
-                raise ValueError("video_list 为空")
-            model = dict(raw_model)
-        except Exception as exc:  # noqa: BLE001
-            last = "%s 结构异常: %s" % (host.split(".")[2], str(exc)[:60])
-            _hgv5_log("v5 tab %s reject: %s" % (bare, last))
-            continue
-        _hgv5_log("v5 tab %s ok (%s, %dB, %d档)"
-                  % (bare, host.split(".")[2], len(resp.content), len(model["video_list"])))
-        return model
-    raise _HGV5Empty("v5 tab 取流失败(%s)" % (last or "unknown"))
-
-# ============ V5 取流胶水结束 ============
-
-
-SITE = "https://hongguoduanju.com"
-EPISODE_PREFIX = "hg-episode-v1:"
-# 红果每集视频模型按清晰度返回多条独立线路（360/480/540/720/1080），
-# 每条带 main_url + backup_url 双 CDN 与独立加密材料。这里把清晰度作为
-# TVBox 多线路暴露；内封音/视轨在解密 _rewrite_moov 时天然全部保留。
-_HG_QUALITY_LINES = (
-    ("2160", "恒轩"),
-    ("1440", " "),
-    ("1080", "  "),
-    ("720",  "   "),
-    ("540",  "    "),
-    ("480",  "     "),
-    ("360",  "      "),
-)
-_QUALITY_LINE_NAME_TO_Q = {
-    "原画": "2160", "蓝光": "1440",
-    "超清": "1080", "高清": "720", "标准": "540",
-    "流畅": "480", "极速": "360", "2160": "2160", "1440": "1440",
-    "1080": "1080", "720": "720",
-    "540": "540", "480": "480", "360": "360",
-}
-
-
-def _split_episode_token(token: str) -> tuple[str, str]:
-    """把 'hg-episode-v1:<q>:<vid>' 解析为 (清晰度, vid)；兼容旧格式 'hg-episode-v1:<vid>'。"""
-    body = str(token or "")
-    if body.startswith(EPISODE_PREFIX):
-        body = body[len(EPISODE_PREFIX):]
-    if ":" in body:
-        head, tail = body.split(":", 1)
-        if head.isdigit():
-            return head, tail
-    return "1080", body
-
-# 官网搜索 SSR 固定约 10 条且几乎不认 page；用多关键词轮换实现“翻页”
-# 注：AI剧/AI漫剧 这套内容类型已按需求移除（与“漫剧”分类逐字重复），故不留 AI 专用关键词。
-
-
-# ---- 本机解密缓存 + 自动清理 ----
-_HG_CACHE_DIR = None
-_HG_CACHE_MAX_FILES = 8          # 最多保留集数
-_HG_CACHE_MAX_BYTES = 400 * 1024 * 1024  # 总容量约 400MB
-_HG_CACHE_MAX_AGE = 6 * 3600     # 超过 6 小时自动删
-
-
-def _hg_cache_dir() -> str:
-    global _HG_CACHE_DIR
-    if _HG_CACHE_DIR and os.path.isdir(_HG_CACHE_DIR):
-        return _HG_CACHE_DIR
-    candidates = []
-    # 优先 App 可写缓存目录（OK影视 / FongMi 常见路径）
-    for root in (
-        "/data/user/0/com.fongmi.android.oktv/cache",
-        "/data/data/com.fongmi.android.oktv/cache",
-        "/data/user/0/com.fongmi.android.tv/cache",
-        "/data/data/com.fongmi.android.tv/cache",
-        "/sdcard/Android/data/com.fongmi.android.oktv/cache",
-        "/sdcard/Android/data/com.fongmi.android.tv/cache",
-        "/sdcard/Download",
-    ):
-        candidates.append(os.path.join(root, "hg_cenc_cache"))
-    try:
-        candidates.append(os.path.join(tempfile.gettempdir(), "hg_cenc_cache"))
-    except Exception:
-        pass
-    try:
-        candidates.append(os.path.join(os.getcwd(), "hg_cenc_cache"))
-    except Exception:
-        pass
-    for path in candidates:
-        try:
-            os.makedirs(path, exist_ok=True)
-            test = os.path.join(path, ".w")
-            with open(test, "wb") as fh:
-                fh.write(b"1")
-            os.remove(test)
-            _HG_CACHE_DIR = path
-            return path
-        except Exception:
-            continue
-    _HG_CACHE_DIR = tempfile.mkdtemp(prefix="hg_cenc_")
-    return _HG_CACHE_DIR
-
-
-def _hg_cache_path(vid: str, quality: str) -> str:
-    safe = re.sub(r"[^0-9A-Za-z_-]", "", str(vid))[:40]
-    q = re.sub(r"[^0-9A-Za-z]", "", str(quality or "q"))[:8]
-    return os.path.join(_hg_cache_dir(), "%s_%s.mp4" % (safe, q))
-
-
-def _hg_cache_list() -> list:
-    root = _hg_cache_dir()
-    files = []
-    try:
-        now = time.time()
-        for name in os.listdir(root):
-            if not name.endswith(".mp4"):
-                continue
-            fp = os.path.join(root, name)
-            if not os.path.isfile(fp):
-                continue
-            try:
-                st = os.stat(fp)
-            except Exception:
-                continue
-            files.append({"path": fp, "size": st.st_size, "mtime": st.st_mtime, "age": now - st.st_mtime})
-    except Exception:
-        return []
-    files.sort(key=lambda x: x["mtime"])  # 旧 -> 新
-    return files
-
-
-def _hg_cache_cleanup(force: bool = False) -> None:
-    """按时间 + 数量 + 体积自动清理本机缓存。"""
-    try:
-        files = _hg_cache_list()
-        if not files and not force:
-            return
-        # 1) 过期删除
-        remain = []
-        for item in files:
-            if item["age"] > _HG_CACHE_MAX_AGE or item["size"] <= 0:
-                try:
-                    os.remove(item["path"])
-                except Exception:
-                    pass
-            else:
-                remain.append(item)
-        # 2) 超量删除最旧
-        total = sum(x["size"] for x in remain)
-        while remain and (len(remain) > _HG_CACHE_MAX_FILES or total > _HG_CACHE_MAX_BYTES):
-            old = remain.pop(0)
-            try:
-                os.remove(old["path"])
-            except Exception:
-                pass
-            total -= old["size"]
-        # 3) 清理残留 tmp
-        root = _hg_cache_dir()
-        for name in os.listdir(root):
-            if name.endswith(".tmp") or name == ".w":
-                try:
-                    os.remove(os.path.join(root, name))
-                except Exception:
-                    pass
-    except Exception:
-        pass
-
-
-
-def _hg_cached_ok(body: Any) -> bool:
-    """旧的整集缓存可能是 bvc2（黑屏有声），吐出去之前先验一下视轨编码。"""
-    try:
-        if not body:
-            return False
-        i = bytes(body).find(b"stsd")
-        if i < 0:
-            return True
-        return bytes(body)[i + 16 : i + 20] in _DECODABLE_ENTRIES
-    except Exception:
-        return True
-
-
-def _hg_cache_get(vid: str, quality: str) -> bytes | None:
-    _hg_cache_cleanup(False)
-    path = _hg_cache_path(vid, quality)
-    try:
-        if os.path.isfile(path) and os.path.getsize(path) > 64:
-            # 读时刷新 mtime，避免刚播又被当过期删
-            try:
-                os.utime(path, None)
-            except Exception:
-                pass
-            with open(path, "rb") as fh:
-                return fh.read()
-    except Exception:
-        return None
-    return None
-
-
-def _hg_cache_put(vid: str, quality: str, data: bytes) -> None:
-    if not data or len(data) < 64:
-        return
-    path = _hg_cache_path(vid, quality)
-    try:
-        _hg_cache_cleanup(False)
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, path)
-        _hg_cache_cleanup(False)
-    except Exception:
-        try:
-            if os.path.exists(path + ".tmp"):
-                os.remove(path + ".tmp")
-        except Exception:
-            pass
-
-
-def _aes_is_fast() -> bool:
-    return AES_BACKEND in ("cryptography", "pycryptodome")
-
-
-def _aes_is_fast() -> bool:
-    return AES_BACKEND in ("cryptography", "pycryptodome")
-
-
-def _http_get_bytes(url: str, headers: dict | None = None, timeout: int = 60) -> bytes:
-    h = dict(headers or {})
-    r = requests.get(url, headers=h, timeout=timeout)
-    r.raise_for_status()
-    return r.content
-
-
-def _probe_content_length(url: str, headers: dict | None = None, timeout: int = 30) -> int:
-    h = dict(headers or {})
-    try:
-        r = requests.head(url, headers=h, timeout=timeout, allow_redirects=True)
-        if r.status_code < 400:
-            cl = r.headers.get("Content-Length") or r.headers.get("content-length")
-            if cl and str(cl).isdigit():
-                return int(cl)
-    except Exception:
-        pass
-    try:
-        hh = dict(h)
-        hh["Range"] = "bytes=0-0"
-        r = requests.get(url, headers=hh, timeout=timeout)
-        cr = r.headers.get("Content-Range") or r.headers.get("content-range") or ""
-        # bytes 0-0/12345
-        if "/" in cr:
-            total = cr.split("/")[-1].strip()
-            if total.isdigit():
-                return int(total)
-        cl = r.headers.get("Content-Length") or "0"
-        if str(cl).isdigit() and int(cl) > 1:
-            return int(cl)
-    except Exception:
-        pass
-    return 0
-
-
-def _download_range(url: str, start: int, end: int, headers: dict | None, timeout: int) -> tuple[int, bytes]:
-    h = dict(headers or {})
-    h["Range"] = "bytes=%d-%d" % (start, end)
-    last_err = None
-    for attempt in range(3):
-        try:
-            r = requests.get(url, headers=h, timeout=timeout)
-            if r.status_code not in (200, 206):
-                raise RuntimeError("range http %s" % r.status_code)
-            data = r.content
-            if not data:
-                raise RuntimeError("empty range body")
-            return start, data
-        except Exception as err:
-            last_err = err
-            try:
-                time.sleep(0.25 * (attempt + 1))
-            except Exception:
-                pass
-    raise RuntimeError("range %s-%s failed: %s" % (start, end, last_err))
-
-
-def _multi_download(url: str, headers: dict | None = None, timeout: int = 90, workers: int = 4) -> bytes:
-    """多分片并行下载，失败则回退整文件单线程。"""
-    headers = dict(headers or {})
-    total = _probe_content_length(url, headers, timeout=min(30, timeout))
-    # 太小或未知长度：直接整下
-    if total <= 0 or total < 2 * 1024 * 1024:
-        return _http_get_bytes(url, headers, timeout=timeout)
-
-    # 分片大小 1~2MB，线程数限制
-    workers = max(2, min(int(workers or 4), 6))
-    chunk = max(1 * 1024 * 1024, min(2 * 1024 * 1024, total // workers))
-    ranges = []
-    start = 0
-    while start < total:
-        end = min(total - 1, start + chunk - 1)
-        ranges.append((start, end))
-        start = end + 1
-
-    parts: dict[int, bytes] = {}
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [
-                pool.submit(_download_range, url, s, e, headers, timeout)
-                for s, e in ranges
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                s, data = fut.result()
-                parts[s] = data
-    except Exception:
-        # 并行失败回退
-        return _http_get_bytes(url, headers, timeout=timeout)
-
-    buf = bytearray()
-    for s, e in ranges:
-        piece = parts.get(s)
-        if piece is None:
-            return _http_get_bytes(url, headers, timeout=timeout)
-        buf.extend(piece)
-    if len(buf) < total * 0.95:
-        # 明显不完整
-        return _http_get_bytes(url, headers, timeout=timeout)
-    return bytes(buf)
-
-
-
-_MANJU_KEYWORDS = [
-    "漫剧", "动漫短剧", "二次元", "漫画短剧", "国漫短剧", "日漫", "动态漫", "动画剧",
-]
-
-# ===== 官方内容类型与分类（取自官方 hongguoduanju.com 的分类路由体系，与 App 同源同 ID）=====
-_HG_CONTENT_TYPES = [
-    ("real-drama", "短剧", [
-        ("", "全部"), ("romance", "爱情"), ("period", "年代"), ("comeback", "逆袭"),
-        ("legend", "传奇"), ("growth", "成长"), ("family", "家庭"), ("clan", "家族"),
-        ("cute-kids", "萌宝"), ("suspense", "悬疑"), ("thriller", "惊悚"), ("horror", "恐怖"),
-        ("supernatural", "志怪"), ("costume", "古装"), ("fantasy", "玄幻"), ("wonder", "奇幻"),
-        ("urban", "都市"), ("youth", "青春"), ("comedy", "喜剧"), ("sci-fi", "科幻"),
-        ("disaster", "灾难"), ("action-adventure", "动作冒险"), ("war", "战争"),
-        ("variety", "综艺"), ("drama", "剧情"),
-    ]),
-    ("comic-drama", "漫剧", [
-        ("", "全部"), ("creative", "脑洞"), ("fantasy", "玄幻"), ("drama", "剧情"),
-        ("apocalypse", "末世"), ("wealthy-family", "豪门"), ("wonder", "奇幻"),
-        ("sci-fi", "科幻"), ("adventure", "冒险"),
-    ]),
-    # 2026-11-16: 漫画分类删除；新增 AI剧(官网 ai-drama) / 男频 / 女频(App 后端 gender 筛选)。
-    ("ai", "AI剧", [("", "全部")]),
-    ("male", "男频", [("", "全部")]),
-    ("female", "女频", [("", "全部")]),
-]
-_HG_ROUTES = {k: v for k, v in ((a, b) for a, b, _ in _HG_CONTENT_TYPES)}
-_HG_ALIAS = {
-    "all": "real-drama", "latest": "real-drama", "hot": "real-drama",
-    "短剧": "real-drama", "真人剧": "real-drama",
-    "manju": "comic-drama", "漫剧": "comic-drama",
-    # AI 剧必须直接映射官网真实路由 ai-drama：_hg_category_page 内部会再过一次 _hg_route_of，
-    # 若映射成 "ai" 会被识别成未知并回退 real-drama（AI剧出短剧内容）。
-    "ai": "ai-drama", "ai剧": "ai-drama", "AI剧": "ai-drama", "AI短剧": "ai-drama",
-    "ai-drama": "ai-drama",
-    "male": "male", "男频": "male", "female": "female", "女频": "female",
-}
-
-def _hg_route_of(tid):
-    t = str(tid or "").strip()
-    if t in _HG_ROUTES:
-        return t
-    return _HG_ALIAS.get(t, "real-drama")
-
-
-# ===== App 后端分类（男频/女频用 gender 筛选；官网 SSR 无男女频路由）=====
-_HG_API_HOST = "https://api5-normal-sinfonlinea.fqnovel.com"
-_HG_CAT_DEVICE = {
-    "device_id": "164306932248411", "iid": "164306932252507", "install_id": "164306932252507",
-    "cdid": "2e6c0bea-a371-494d-ab17-5e7ae7b70021", "version_name": "7.4.3.32",
-    "channel": "vivo_8662_64", "os_version": "12", "device_type": "PGT-AN10",
-    "device_brand": "vivo", "device_model": "PGT-AN10", "os_api": "31", "x_tt_dt": "",
-    "ua": "com.phoenix.read/74332 (Linux; U; Android 12; zh_CN; PGT-AN10; Build/V417IR)",
-}
-
-
-def _app_category_list(genre, page, gender=None):
-    """App 后端 landpage 分类。gender: None 全部 / ["1"] 男频 / ["0"] 女频。
-    返回 (cards, total, total_pages)；卡片已映射成 _item 认的 SSR 字段名。"""
-    try:
-        page = max(1, int(page))
-    except (TypeError, ValueError):
-        page = 1
-    limit = 24
-    devices = _HG_CAT_DEVICE
-    params = {
-        "aid": "8662", "app_name": "novelread", "version_code": "74332",
-        "version_name": "7.4.3.32", "device_platform": "android",
-        "device_type": "PGT-AN10", "os_version": "12", "channel": "vivo_8662_64",
-        "iid": devices["iid"], "device_id": devices["device_id"], "cdid": devices["cdid"],
-        "_rticket": str(int(time.time() * 1000)),
-    }
-    body = {
-        "filter_ids": "", "req_scene": genre, "offset": (page - 1) * limit,
-        "need_selector_panel": False, "limit": limit,
-        "select_items": {
-            "gender": gender or [], "genre": [genre], "sort": ["hot_score"],
-            "category_dim_theme": [], "category_dim_epoch": [],
-            "category_dim_role": [], "online_time": [],
-        },
-        "session_id": "", "req_type": "only_content", "client_req_type": 3,
-    }
-    req_headers = {"User-Agent": devices["ua"], "Accept": "application/json",
-                   "Content-Type": "application/json; charset=UTF-8"}
-    signed_headers, signed_url = _core_sixgod(
-        _HG_API_HOST + "/reading/distribution/category/landpage/v",
-        params, devices, body, req_headers)
-    data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    sess = requests.Session()
-    sess.trust_env = False
-    resp = sess.post(signed_url, headers=signed_headers, data=data, timeout=20)
-    j = _json_response(resp)
-    d = j.get("data") or {}
-    items = d.get("video_data") or []
-    # App 后端不给 total，只给 has_more / next_offset：有下一页就多报页数，让壳子能持续翻。
-    has_more = bool(d.get("has_more")) or int(d.get("next_offset") or 0) > 0
-    total_pages = page + 100 if has_more else page
-    total = total_pages * limit
-    # App 字段 -> _item 认的 SSR 字段
-    cards = [{
-        "series_id": str(it.get("series_id") or ""),
-        "series_name": it.get("title") or "未命名",
-        "series_cover": it.get("cover") or "",
-        "episode_cnt": it.get("episode_cnt") or 0,
-        "series_intro": it.get("video_desc") or "",
-    } for it in items if it.get("series_id")]
-    return cards, total, total_pages
-
-def _hg_category_page(route, cat, page):
-    """官方分类页：/category/{route}/{item}?page=N，数据在 _ROUTER_DATA。"""
-    route = _hg_route_of(route)
-    path = "/category/" + route
-    if cat:
-        path += "/" + str(cat)
-    sess = requests.Session()
-    sess.trust_env = False
-    sess.headers.update({"User-Agent": UA, "Referer": SITE + "/"})
-    r = sess.get(SITE + path, params={"page": str(max(1, int(page or 1)))}, timeout=25)
-    html = r.text or ""
-    m = re.search(r"(?:window\.)?_ROUTER_DATA\s*=\s*", html)
-    if not m:
-        raise HongguoPluginError("分类页没有路由数据")
-    v, _ = json.JSONDecoder().raw_decode(html[m.end():])
-    p = ((v.get("loaderData") or {}).get("category_$") or {})
-    return p
-
-VIDEO_URL = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/"
-VIDEO_URL_ALT = "https://api5-normal-lf.fqnovel.com/novel/player/multi_video_model/v1/"
-# 2026-11-11 实测情报：multi_video_model/v1/ 已停服（任何请求只回空包），
-# 同主机生效的是 video_model/v1/，请求体改为顶层 video_id。两套端点并存，自动择优。
-VIDEO_URL_SINGLE = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_model/v1/"
-VIDEO_URL_SINGLE_ALT = "https://api5-normal-lf.fqnovel.com/novel/player/video_model/v1/"
-
-UA = "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-APP_UA = "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
-MEDIA_UA = "com.phoenix.read/71332"
-
-
-
-
-_HTML_FETCH_ATTEMPTS = 3
-
-_HTML_FETCH_BACKOFF_SECONDS = 1.5
-
-_RANGE_FETCH_ATTEMPTS = 3
-
-_RANGE_FETCH_BACKOFF_SECONDS = 0.8
-
-class HongguoPluginError(RuntimeError):
-    pass
-
-def _text(value: Any) -> str:
-    return str(value or "").strip()
-
-def _first(*values: Any) -> str:
-    for value in values:
-        if isinstance(value, (list, tuple)):
-            result = _first(*value)
-        elif isinstance(value, Mapping):
-            result = _first(
-                value.get("url"),
-                value.get("uri"),
-                value.get("src"),
-                value.get("download_url"),
-                value.get("main_url"),
-                value.get("backup_url"),
-                value.get("backup_url_1"),
-                value.get("play_addr"),
-                value.get("url_list"),
-            )
-        else:
-            result = _text(value)
-        if result:
-            return result
-    return ""
-
-def _trim_store(store: Any, cap: int = 512, max_age: float = 0.0) -> None:
-    """给常驻进程用的字典裁剪：超量就丢最旧的（必要时先丢过期的）。
-
-    影视仓里的 py 进程可能连跑几周不重启，这类"记一下 vid/剧集"的表
-    如果没人裁剪，键值对会一直涨——属于典型的长稳隐患。
-    dict 保序，所以 next(iter(store)) 拿到的就是最早写入的那个。
-    """
-    try:
-        if not isinstance(store, dict):
-            return
-        if max_age > 0:
-            cutoff = time.time() - max_age
-            for key in [k for k, v in store.items() if isinstance(v, (int, float)) and v < cutoff]:
-                store.pop(key, None)
-        while len(store) > cap:
-            try:
-                store.pop(next(iter(store)))
-            except StopIteration:
-                break
-    except Exception:
-        pass
-
-def _json_response(response: requests.Response) -> Any:
-    response.raise_for_status()
-    # 上游取流接口偶发 HTTP 200 + 空体（Content-Length: 0），
-    # 直接 .json() 只会抛 JSONDecodeError，日志里看不出根因，这里单独点明。
-    try:
-        body = response.content
-    except Exception:
-        body = b""
-    if not body:
-        raise HongguoPluginError(
-            "上游取流接口返回空响应（HTTP %s）" % getattr(response, "status_code", "?")
-        )
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise HongguoPluginError("上游响应不是 JSON") from exc
-
-def _router_data(html: str) -> dict[str, Any]:
-    match = re.search(r"(?:window\.)?_ROUTER_DATA\s*=\s*", html)
-    if not match:
-        raise HongguoPluginError("页面没有路由数据")
-    try:
-        value, _ = json.JSONDecoder().raw_decode(html[match.end() :])
-    except json.JSONDecodeError as exc:
-        raise HongguoPluginError("页面路由数据解析失败") from exc
-    if not isinstance(value, dict):
-        raise HongguoPluginError("页面路由数据格式错误")
-    return value
-
-def _media_url(item: Mapping[str, Any]) -> str:
-    return _first(
-        item.get("main_url"),
-        item.get("backup_url"),
-        item.get("backup_url_1"),
-        item.get("play_addr"),
-        item.get("url"),
-    )
-
-def _spade_value(item: Mapping[str, Any]) -> str:
-    encrypt_info = item.get("encrypt_info")
-    if not isinstance(encrypt_info, Mapping):
-        encrypt_info = {}
-    return _first(item.get("spade_a"), encrypt_info.get("spade_a"))
-
-# ===== NEW SPADE KEY ALGO (from 红果短剧sky.py, v51 兼容) =====
-def _spade_direct(text: str) -> bytes | None:
-    """对齐 node 的 T20()：把一段文本当密钥本体读。
-
-    十六进制优先，其次 base64；只有长度落在 16/24/32（AES-128/192/256）才认。
-    """
-    value = (text or "").strip()
-    if not value:
-        return None
-    if len(value) % 2 == 0 and all(char in "0123456789abcdefABCDEF" for char in value):
-        try:
-            raw = binascii.unhexlify(value)
-        except (ValueError, binascii.Error):
-            raw = b""
-        if len(raw) in (16, 24, 32):
-            return raw
-    try:
-        raw = _b64(value + "=" * (-len(value) % 4))
-    except Exception:  # noqa: BLE001 - base64 失败就当不是密钥
-        return None
-    return raw if len(raw) in (16, 24, 32) else None
-
-
-
-def _yqt(value: int) -> int:
-    """node 的 Yqt()：'0'-'9' -> 0-9，'a'-'z' -> 10-35，其它 -1。"""
-    if 48 <= value <= 57:
-        return value - 48
-    if 97 <= value <= 122:
-        return value - 97 + 10
-    return -1
-
-
-
-def _spade_payload(spade: str) -> str:
-    """对齐 node 的 qqt()：解出 spade_a 里包裹的「payload + type」。
-
-    布局：三字节异或出偏移 c，type_len = c-48，data_len = len-c+47；
-    真正的内容在原始串的 [1, 1+data_len) 段，先按 zqt(..., t=null, n=0)
-    做交替种子异或还原，再用首字符解码出 payload 的截取长度。
-    """
-    raw = _b64((spade or "").strip() + "=" * (-len(spade or "") % 4))
-    if len(raw) < 5:
-        return ""
-    magic = (raw[0] ^ raw[1] ^ raw[2]) & 0xFF
-    type_len = magic - 48
-    data_len = len(raw) - magic + 47
-    if type_len < 1 or data_len < 1 or 1 + data_len > len(raw):
-        return ""
-    if len(raw) - type_len - 2 < 0:
-        return ""
-    body = bytearray(raw[1 : 1 + data_len])
-    seed_left, seed_right = 85, 250
-    for index in range(len(body)):
-        value = body[index]
-        if index & 1:
-            previous = seed_left
-            seed_left = value
-        else:
-            previous = seed_right
-            seed_right = value
-        body[index] = ((previous ^ value) - 21 - bin(index).count("1")) & 0xFF
-    head = _yqt(body[0])
-    if head < 0 or data_len - head < 2:
-        return ""
-    begin = 1
-    size = data_len - head - 1
-    return bytes(body[begin : begin + size]).decode("utf-8", "ignore")
-
-
-
-
-def _derive_content_key_legacy(spade_b64: str) -> bytes:
-    raw = _b64(spade_b64)
-    if len(raw) < 3:
-        raise HongguoPluginError("spade_a 太短")
-    v8 = len(raw) - (raw[0] ^ raw[1] ^ raw[2]) + 47
-    if v8 <= 0 or 1 + v8 > len(raw):
-        v8 = len(raw) - 1
-    if v8 < 33:
-        raise HongguoPluginError("spade_a 长度异常")
-    value = bytearray(raw[1 : 1 + v8])
-    va, vb = 85, 246
-    for index in range(v8):
-        previous = va if index & 1 else vb
-        if index & 1:
-            va = value[index]
-        else:
-            vb = value[index]
-        value[index] = (-21 - bin(index).count("1") + (previous ^ value[index])) & 0xFF
-    try:
-        return binascii.unhexlify(bytes(value[1:33]).decode("ascii"))
-    except (ValueError, binascii.Error) as exc:
-        raise HongguoPluginError("spade_a 密钥材料无效") from exc
-
-def _find_box(data: memoryview, fourcc: bytes, start: int) -> tuple[int, int]:
-    for index in range(max(4, start), len(data) - 4):
-        if data[index : index + 4] != fourcc:
-            continue
-        size = struct.unpack(">I", data[index - 4 : index])[0]
-        if size == 1 and index + 12 <= len(data):
-            size = struct.unpack(">Q", data[index + 4 : index + 12])[0]
-        if 8 <= size <= 5_000_000 and index - 4 + size <= len(data):
-            return index - 4, size
-    return -1, 0
-
-def _box_body(data: memoryview, fourcc: bytes, start: int) -> memoryview | None:
-    offset, size = _find_box(data, fourcc, start)
-    return data[offset + 8 : offset + size] if offset >= 0 else None
-
-def _parse_track(
-    moov: memoryview,
-    track_offset: int,
-) -> tuple[list[int], list[int], list[int], list[int], int, int] | None:
-    if track_offset < 0:
-        return None
-    stbl_offset, _ = _find_box(moov, b"stbl", track_offset + 8)
-    if stbl_offset < 0:
-        return None
-    stsz = _box_body(moov, b"stsz", stbl_offset)
-    stco = _box_body(moov, b"stco", stbl_offset)
-    co64 = _box_body(moov, b"co64", stbl_offset)
-    stsc = _box_body(moov, b"stsc", stbl_offset)
-    saiz = _box_body(moov, b"saiz", stbl_offset)
-    saio = _box_body(moov, b"saio", stbl_offset)
-    if any(value is None for value in (stsz, stsc, saiz, saio)) or (
-        stco is None and co64 is None
-    ):
-        return None
-    assert stsz is not None and stsc is not None
-    assert saiz is not None and saio is not None
-    default_size = struct.unpack(">I", stsz[4:8])[0]
-    sample_count = struct.unpack(">I", stsz[8:12])[0]
-    sizes = (
-        [default_size] * sample_count
-        if default_size
-        else [
-            struct.unpack(">I", stsz[12 + index * 4 : 16 + index * 4])[0]
-            for index in range(sample_count)
-        ]
-    )
-    chunk_table = stco if stco is not None else co64
-    assert chunk_table is not None
-    chunk_count = struct.unpack(">I", chunk_table[4:8])[0]
-    chunk_width = 4 if stco is not None else 8
-    offsets = [
-        int.from_bytes(
-            chunk_table[
-                8 + index * chunk_width : 8 + (index + 1) * chunk_width
-            ],
-            "big",
-        )
-        for index in range(chunk_count)
-    ]
-    entry_count = struct.unpack(">I", stsc[4:8])[0]
-    entries = [
-        (
-            struct.unpack(">I", stsc[8 + index * 12 : 12 + index * 12])[0],
-            struct.unpack(">I", stsc[12 + index * 12 : 16 + index * 12])[0],
-        )
-        for index in range(entry_count)
-    ]
-    chunk_samples = [0] * chunk_count
-    for index, (first_chunk, samples_per_chunk) in enumerate(entries):
-        end = entries[index + 1][0] - 1 if index + 1 < len(entries) else chunk_count
-        for chunk in range(first_chunk - 1, min(end, chunk_count)):
-            chunk_samples[chunk] = samples_per_chunk
-    saiz_flags = int.from_bytes(saiz[1:4], "big")
-    saiz_cursor = 12 if saiz_flags & 1 else 4
-    if len(saiz) < saiz_cursor + 5:
-        return None
-    default_aux_size = saiz[saiz_cursor]
-    aux_count = struct.unpack(">I", saiz[saiz_cursor + 1 : saiz_cursor + 5])[0]
-    aux_sizes = (
-        [default_aux_size] * aux_count
-        if default_aux_size
-        else [
-            int(saiz[saiz_cursor + 5 + index])
-            for index in range(aux_count)
-            if saiz_cursor + 5 + index < len(saiz)
-        ]
-    )
-    if len(aux_sizes) != aux_count:
-        return None
-    saio_flags = int.from_bytes(saio[1:4], "big")
-    saio_cursor = 12 if saio_flags & 1 else 4
-    offset_width = 8 if saio[0] == 1 else 4
-    if len(saio) < saio_cursor + 4 + offset_width:
-        return None
-    entry_count = int.from_bytes(saio[saio_cursor : saio_cursor + 4], "big")
-    if entry_count < 1:
-        return None
-    aux_offset = int.from_bytes(
-        saio[saio_cursor + 4 : saio_cursor + 4 + offset_width],
-        "big",
-    )
-    return sizes, offsets, chunk_samples, aux_sizes, aux_offset, sample_count
-
-def _replace_sinf(data: bytearray) -> None:
-    # sinf 盒的首个子盒必为 frma（CENC 规范：frma/schm/schi）。
-    # 这里校验后再清零，避免把 avcC/hvcC 配置数据里恰好出现的 "sinf" 字节
-    # 当成盒来清零，那样会毁掉解码器配置，表现为视轨丢失/只有声音。
-    _sinf_children = (b"frma", b"schm", b"schi")
-    position = 0
-    while True:
-        position = data.find(b"sinf", position)
-        if position < 0:
-            return
-        if position >= 4:
-            size = struct.unpack(">I", data[position - 4 : position])[0]
-            end = position - 4 + size
-            child = bytes(data[position + 8 : position + 12])
-            if 8 <= size < 50_000 and end <= len(data) and child in _sinf_children:
-                data[position : position + 4] = b"free"
-                data[position + 4 : end] = b"\x00" * max(0, end - position - 4)
-                position = end
-                continue
-        position += 4
-
-def decrypt_mp4_cenc(data: bytes, content_key: bytes) -> bytes:
-    if len(content_key) != 16:
-        raise HongguoPluginError("CENC 密钥长度错误")
-    result = bytearray(data)
-    if len(result) < 16:
-        raise HongguoPluginError("MP4 数据过短")
-    moov_start, moov_size = _find_box(memoryview(result), b"moov", 0)
-    if moov_start < 0 or moov_size < 8:
-        raise HongguoPluginError("MP4 moov 越界")
-    moov = memoryview(result)[moov_start : moov_start + moov_size]
-    tracks: list[int] = []
-    track_search = 0
-    while True:
-        track, track_size = _find_box(moov, b"trak", track_search)
-        if track < 0:
-            break
-        tracks.append(track)
-        track_search = track + max(track_size, 8)
-    decrypted_samples = 0
-    for track in tracks:
-        parsed = _parse_track(moov, track)
-        if parsed is None:
-            continue
-        sizes, offsets, chunk_counts, aux_sizes, aux_offset, sample_count = parsed
-        aux_size = sum(max(size, 8) for size in aux_sizes)
-        if not sample_count or aux_offset < 0 or aux_offset + aux_size > len(result):
-            continue
-        aux = result[aux_offset : aux_offset + aux_size]
-        sample_index = 0
-        aux_index = 0
-        for chunk_index, chunk_offset in enumerate(offsets):
-            current = chunk_offset
-            for _ in range(chunk_counts[chunk_index]):
-                if sample_index >= sample_count or sample_index >= len(sizes):
-                    break
-                size = sizes[sample_index]
-                if current + size > len(result):
-                    raise HongguoPluginError("MP4 样本越界")
-                if sample_index >= len(aux_sizes):
-                    raise HongguoPluginError("MP4 辅助信息数量不足")
-                entry_size = max(aux_sizes[sample_index], 8)
-                iv = bytes(aux[aux_index : aux_index + min(entry_size, 8)]).ljust(
-                    8, b"\0"
-                ) + b"\0" * 8
-                result[current : current + size] = _aes_ctr_decrypt(
-                    content_key, iv, bytes(result[current : current + size])
-                )
-                current += size
-                sample_index += 1
-                aux_index += entry_size
-                decrypted_samples += 1
-    if not decrypted_samples:
-        raise HongguoPluginError("MP4 没有可解密的 CENC 样本")
-    moov_buffer = bytearray(result[moov_start : moov_start + moov_size])
-    _restore_cenc_codecs(moov_buffer)
-    _replace_sinf(moov_buffer)
-    result[moov_start : moov_start + moov_size] = moov_buffer
-    return bytes(result)
-
-MEDIA_HEADERS = {"User-Agent": MEDIA_UA, "Referer": "https://novel.snssdk.com/"}
-
-_STREAM_PORT_RANGE = (10010, 10030)
-# 每块越小，播放器拿到首字节越快：CENC 是整块解密完才吐，1MB 一块在纯 Python
-# AES 下要 2~8 秒才出声（真机表现为一直转圈、进度条不动）。128KB 一块首字节不到 1 秒，
-# 总吞吐不变（下游按 64KB 连续写）。
-_STREAM_CHUNK = 1 << 17
-_STREAM_HEAD_PROBE = 1 << 16
-_STREAM_TTL_SECONDS = 900
-_STREAM_MAX_SESSIONS = 4
-_STREAM_INFLIGHT_WAIT = 60
-# 建会话（取 video_model + 拉 moov）冷启动约 3~18s；播放器连上来时最多等这么久，
-# 超过就带着已有的会话继续，别把响应头拖过播放器的读超时。
-_STREAM_WARM_WAIT = 15
-_STREAM_STATE: dict[str, Any] = {"port": 0, "server": None, "sessions": {}, "inflight": {}}
-_STREAM_LOCK = threading.RLock()
-
-
-def _toplevel_boxes(buf: bytes) -> list[tuple[int, int, bytes]]:
-    boxes: list[tuple[int, int, bytes]] = []
-    cursor = 0
-    while cursor + 8 <= len(buf):
-        size = struct.unpack(">I", buf[cursor : cursor + 4])[0]
-        fourcc = bytes(buf[cursor + 4 : cursor + 8])
-        if size == 1:
-            if cursor + 16 > len(buf):
-                break
-            size = struct.unpack(">Q", buf[cursor + 8 : cursor + 16])[0]
-        if size < 8:
-            break
-        boxes.append((cursor, size, fourcc))
-        cursor += size
-    return boxes
-
-
-_MEDIA_TLS = threading.local()
-
-
-def _media_session() -> "requests.Session":
-    """拉媒体分片用的线程本地 session（keep-alive），省掉每块重新握手。"""
-    ses = getattr(_MEDIA_TLS, "s", None)
-    if ses is None:
-        ses = requests.Session()
-        ses.trust_env = False
-        ses.headers.update(MEDIA_HEADERS)
-        _MEDIA_TLS.s = ses
-    return ses
-
-
-def _range_get(url: str, start: int, end: int) -> tuple[bytes, int]:
-    headers = {"Range": "bytes=%d-%d" % (start, end)}
-    expected = end - start + 1
-    last_error: Exception | None = None
-    for attempt in range(_RANGE_FETCH_ATTEMPTS):
-        if attempt:
-            time.sleep(_RANGE_FETCH_BACKOFF_SECONDS * attempt)
-        try:
-            response = _media_session().get(url, headers=headers, timeout=60)
-        except requests.RequestException as error:
-            last_error = error
-            continue
-        if response.status_code not in (200, 206):
-            last_error = HongguoPluginError(
-                "媒体分片请求失败 %s" % response.status_code
-            )
-            continue
-        body = response.content
-        # 上游偶发返回短包；短于请求长度时重试，避免播放器收到截断数据。
-        if not body or (response.status_code == 206 and len(body) < expected):
-            last_error = HongguoPluginError(
-                "媒体分片长度不足 %d/%d" % (len(body), expected)
-            )
-            continue
-        total = 0
-        content_range = response.headers.get("Content-Range") or ""
-        if "/" in content_range:
-            tail = content_range.rsplit("/", 1)[1].strip()
-            if tail.isdigit():
-                total = int(tail)
-        if not total:
-            length = response.headers.get("Content-Length") or ""
-            total = int(length) if length.isdigit() else 0
-        return body, total
-    raise last_error or HongguoPluginError("媒体分片请求失败")
-
-
-def _fetch_moov(url: str) -> tuple[int, int, bytes]:
-    probe, total = _range_get(url, 0, _STREAM_HEAD_PROBE - 1)
-    if not total:
-        raise HongguoPluginError("媒体总长度未知")
-    moov_start = 0
-    moov_size = 0
-    for offset, size, fourcc in _toplevel_boxes(probe):
-        if fourcc == b"moov":
-            moov_start = offset
-            moov_size = size
-            break
-    if not moov_size:
-        raise HongguoPluginError("未找到 moov 顶层盒")
-    if moov_start + moov_size > total:
-        raise HongguoPluginError("moov 越界")
-    if moov_start + moov_size <= len(probe):
-        return total, moov_start, bytes(probe[moov_start : moov_start + moov_size])
-    moov, _ = _range_get(url, moov_start, moov_start + moov_size - 1)
-    if len(moov) != moov_size:
-        raise HongguoPluginError("moov 分片长度不符")
-    return total, moov_start, moov
-
-
-# 解码器配置盒 -> 真实 sample entry 四字符码。
-# CENC 的 sinf/frma 缺失或无效时，这是判断真实编码最可靠的依据：
-# 一律兜底 avc1 会把 HEVC(hvc1) 错标成 H.264，播放器按错编码解视轨，
-# 表现为「有声音没画面 / 视轨缺失」——这正是低清晰度线路只有超清能看的原因。
-_CONFIG_BOX_TO_FORMAT = (
-    (b"hvcC", b"hvc1"),
-    (b"hev1C", b"hev1"),
-    (b"av1C", b"av01"),
-    (b"vpcC", b"vp09"),
-    (b"avcC", b"avc1"),
-    (b"dvvC", b"dvh1"),
-    (b"dvhC", b"dvh1"),
-)
-_AUDIO_CONFIG_BOX_TO_FORMAT = (
-    (b"esds", b"mp4a"),
-    (b"opusC", b"Opus"),
-    (b"ac-3", b"ac-3"),
-    (b"ec-3", b"ec-3"),
-)
-
-
-def _format_from_config_box(blob: bytes, kind: bytes) -> bytes:
-    """按 sample entry 内的解码器配置盒推断真实编码，找不到返回空串。"""
-    probes = _AUDIO_CONFIG_BOX_TO_FORMAT + _CONFIG_BOX_TO_FORMAT if kind == b"enca" \
-        else _CONFIG_BOX_TO_FORMAT + _AUDIO_CONFIG_BOX_TO_FORMAT
-    hit_pos, hit_fmt = -1, b""
-    for fourcc, fmt in probes:
-        pos = blob.find(fourcc)
-        # 取最靠前的配置盒：sample entry 内通常只含一个，靠前者更可能是本轨的配置
-        if pos >= 0 and (hit_pos < 0 or pos < hit_pos):
-            hit_pos, hit_fmt = pos, fmt
-    return hit_fmt
-
-
-def _original_format_near(data: bytearray, entry_pos: int, default: bytes, kind: bytes = b"encv") -> bytes:
-    """从 sample entry 后的 sinf/frma 读取原始四字符码（avc1/hvc1/mp4a 等）。
-    frma 缺失/无效时回退到配置盒探测，而不是一律兜底 avc1。"""
-    blob = bytes(data[entry_pos : min(len(data), entry_pos + 800)])
-    idx = 0
-    while True:
-        pos = blob.find(b"frma", idx)
-        if pos < 0:
-            break
-        if pos + 8 <= len(blob):
-            fmt = bytes(blob[pos + 4 : pos + 8])
-            if fmt not in (b"", b"\x00\x00\x00\x00", b"encv", b"enca") and all(32 <= c < 127 for c in fmt):
-                return fmt
-        idx = pos + 4
-    probed = _format_from_config_box(blob, kind)
-    return probed or default
-
-
-def _restore_cenc_codecs(data: bytearray) -> None:
-    """把 encv/enca 还原为真实编码（frma 优先，其次按 avcC/hvcC 等配置盒判定）。
-    避免一律改成 avc1/hvc1 导致非对应编码的视轨解不出画面。"""
-    pos = 0
-    while True:
-        pos = data.find(b"encv", pos)
-        if pos < 0:
-            break
-        data[pos : pos + 4] = _original_format_near(data, pos, b"avc1", b"encv")
-        pos += 4
-    pos = 0
-    while True:
-        pos = data.find(b"enca", pos)
-        if pos < 0:
-            break
-        data[pos : pos + 4] = _original_format_near(data, pos, b"mp4a", b"enca")
-        pos += 4
-
-
-def _moov_has_video_track(moov: bytes) -> bool:
-    """moov 中是否存在 hdlr='vide' 的轨。用于校验某清晰度是否真的带视轨。"""
-    view = memoryview(moov)
-    search = 0
-    found_trak = False
-    while True:
-        trak, trak_size = _find_box(view, b"trak", search)
-        if trak < 0:
-            break
-        found_trak = True
-        search = trak + max(trak_size, 8)
-        hdlr = _box_body(view, b"hdlr", trak + 8)
-        if hdlr is not None and len(hdlr) >= 12:
-            if bytes(hdlr[8:12]) == b"vide":
-                return True
-    # 解析不出任何 trak 时不轻易判死刑，交由后续解密流程定夺
-    return not found_trak
-
-
-def _rewrite_moov(moov: bytes) -> bytes:
-    result = bytearray(moov)
-    _restore_cenc_codecs(result)
-    _replace_sinf(result)
-    return bytes(result)
-
-
-def _sample_table(moov: bytes, moov_start: int) -> list[tuple[int, int, bytes]]:
-    view = memoryview(moov)
-    samples: list[tuple[int, int, bytes]] = []
-    track_search = 0
-    while True:
-        track, track_size = _find_box(view, b"trak", track_search)
-        if track < 0:
-            break
-        track_search = track + max(track_size, 8)
-        parsed = _parse_track(view, track)
-        if parsed is None:
-            continue
-        sizes, offsets, chunk_counts, aux_sizes, aux_offset, sample_count = parsed
-        aux_length = sum(max(size, 8) for size in aux_sizes)
-        aux_local = aux_offset - moov_start
-        if aux_local < 0 or aux_local + aux_length > len(moov):
-            raise HongguoPluginError("CENC 辅助信息不在 moov 内，无法流式解密")
-        aux = moov[aux_local : aux_local + aux_length]
-        sample_index = 0
-        aux_index = 0
-        for chunk_index, chunk_offset in enumerate(offsets):
-            current = chunk_offset
-            for _ in range(chunk_counts[chunk_index]):
-                if sample_index >= sample_count or sample_index >= len(sizes):
-                    break
-                if sample_index >= len(aux_sizes):
-                    raise HongguoPluginError("CENC 辅助信息数量不足")
-                entry_size = max(aux_sizes[sample_index], 8)
-                initial_vector = bytes(
-                    aux[aux_index : aux_index + min(entry_size, 8)]
-                ).ljust(8, b"\0") + b"\0" * 8
-                samples.append((current, sizes[sample_index], initial_vector))
-                current += sizes[sample_index]
-                aux_index += entry_size
-                sample_index += 1
-    if not samples:
-        raise HongguoPluginError("moov 中没有可解密的 CENC 样本")
-    samples.sort()
-    return samples
-
-
-
-_HG_Q_TO_QTYPE = {"2160": "0", "1440": "2", "1080": "1", "720": "10", "540": "20", "480": "30", "360": "40"}
-_Q_LABEL = {"2160": "原画", "1440": "蓝光", "1080": "超清", "720": "高清", "540": "标准", "480": "流畅", "360": "极速"}
-_QTYPE_TO_Q = {"0": "2160", "2": "1440", "1": "1080", "10": "720", "20": "540", "30": "480", "40": "360"}
-# 壳里播放器认得的标准视轨四字符码；bvc2（ByteVC2）不在其中，只出声音不出画面
-_DECODABLE_ENTRIES = (b"hvc1", b"hev1", b"avc1", b"avc3")
-
-
-def _hg_entry_is_bytevc2(item: Any) -> bool:
-    """单个清晰度条目是不是 ByteVC2（壳解不了，会黑屏只有声音）。"""
-    return isinstance(item, Mapping) and "bytevc2" in str(item.get("gear_des_key") or "")
-
-
-def _hg_is_bytevc2(rows: Any) -> bool:
-    try:
-        return any(_hg_entry_is_bytevc2(x) for x in (rows or []))
-    except Exception:
-        return False
-
-
-_VIDEO_FOURCCS = (b"hvc1", b"hev1", b"hvc2", b"hev2", b"avc1", b"avc3",
-                  b"bvc2", b"bv2C", b"av01", b"vp09", b"encv")
-
-
-def _hg_moov_fourcc(moov: bytes) -> bytes:
-    """从 moov 的 stsd 里取视轨 sample entry 四字符码。
-
-    注意 moov 里音轨、视轨各有一个 stsd，谁在前不固定（实测《反向拿捏2》第 8 集
-    兜底直链的 moov 是音轨 mp4a 在前）。只认第一个 stsd 会把 hvc1 误判成 mp4a，
-    于是明明能播的 hvc1 直链被验成不可播。这里按顺序找第一个「视频类」四字符码。
-    """
-    first = b""
-    i = moov.find(b"stsd")
-    pos = 0
-    while i >= 0:
-        j = i + 4 + 8
-        cc = bytes(moov[j + 4 : j + 8])
-        if not first:
-            first = cc
-        if cc in _VIDEO_FOURCCS:
-            return cc
-        pos = i + 4
-        i = moov.find(b"stsd", pos)
-    return first
-
-
-def _hg_plain_candidates(model: Mapping[str, Any], quality: str = "1080", strict: bool = False) -> list:
-    """备用接口（codec_type=1）的标准 hvc1 直链候选。
-
-    只收非 bytevc2 且能解出地址的条目；返回 [(url, size), ...]。
-    strict=True 时只认这一档自己的清晰度，绝不跨档串用（防止 1080 被换成 720）。
-    """
-    fb = _fallback_api_value(model.get("fallback_api") if isinstance(model, Mapping) else None)
-    if not fb:
-        return []
-    api = re.sub(r"codec_type=\d+", "codec_type=1", fb)
-    if "codec_type=" not in api:
-        api = api + ("&" if "?" in api else "?") + "codec_type=1"
-    j = None
-    for _i in range(2):
-        try:
-            r = requests.get(api, headers={"User-Agent": APP_UA}, timeout=8)
-            if r.status_code == 200:
-                j = r.json()
-                if isinstance(j, Mapping):
-                    break
-        except Exception:
-            j = None
-        try:
-            time.sleep(0.3)
-        except Exception:
-            pass
-    if not isinstance(j, Mapping):
-        return []
-    data = j
-    for key in ("video_info", "data"):
-        if isinstance(data.get(key), Mapping):
-            data = data[key]
-    if isinstance(data.get("data"), Mapping):
-        data = data["data"]
-    raw_list = data.get("video_list") or {}
-    items = list(raw_list.values()) if isinstance(raw_list, Mapping) else [x for x in raw_list if isinstance(x, Mapping)]
-    if not items:
-        return []
-    seed = _key_seed_from_model(data)
-    first = _HG_Q_TO_QTYPE.get(str(quality), "1")
-    if strict:
-        order = [first]
-    else:
-        order = [first] + [q for q in ("0", "2", "1", "10", "20", "30", "40") if q != first]
-    out = []
-    seen = set()
-    for qt in order:
-        for it in items:
-            if not isinstance(it, Mapping) or _hg_entry_is_bytevc2(it):
-                continue
-            if str(it.get("quality_type") or "") != qt:
-                continue
-            raw = _text(it.get("main_url"))
-            pick = raw
-            if seed and raw and not raw.startswith("http"):
-                try:
-                    pick = _decrypt_spade_url(raw, seed) or raw
-                except Exception:
-                    pick = raw
-            if not pick.startswith("http") or pick in seen:
-                continue
-            seen.add(pick)
-            out.append((pick, int(it.get("size") or 0)))
-    return out
-
-
-def _hg_entry_size(item: Any) -> int:
-    """从模型条目里取字节数（video_meta.size 优先，缺了看顶层 size）。"""
-    try:
-        if not isinstance(item, Mapping):
-            return 0
-        vm = item.get("video_meta")
-        if isinstance(vm, Mapping) and vm.get("size"):
-            return int(vm.get("size") or 0)
-        return int(item.get("size") or 0)
-    except Exception:
-        return 0
-
-
-def _hg_plain_url_session(url: str, size: int = 0) -> Any:
-    """上游本就是未加密直链时，验成标准 hvc1/avc1 且中段 206 才返回直通会话。
-
-    站点对部分集数给的是 1:normal（没有 encrypt_info）：这类流不需要解密，
-    但同样不能把 bytevc2 或加密壳丢给播放器，所以沿用同一套四字符码 + 视频轨 + 中段校验。
-    """
-    if not isinstance(url, str) or not url.startswith("http"):
-        return None
-    try:
-        total, _moov_start, moov = _fetch_moov(url)
-    except Exception:
-        return None
-    if _hg_moov_fourcc(moov) not in _DECODABLE_ENTRIES:
-        return None
-    if not _moov_has_video_track(moov):
-        return None
-    mid = max((total or size) // 2, 1024)
-    try:
-        head = requests.get(
-            url,
-            headers={"Range": "bytes=%d-%d" % (mid, mid + 1023), "User-Agent": MEDIA_UA},
-            timeout=8,
-        )
-        if head.status_code != 206:
-            return None
-    except Exception:
-        return None
-    return _PlainSession(url, total or size)
-
-
-def _hg_plain_session(model: Mapping[str, Any], quality: str = "1080", strict: bool = True) -> Any:
-    """挑一条确认是标准 hvc1/avc1、且能按 Range 取中段（可 seek）的直通流。
-
-    三条候选都验不过就返回 None，交给调用方报错重试，绝不把 bvc2 丢给播放器。
-    """
-    for url, size in _hg_plain_candidates(model, quality, strict)[:3]:
-        sess = _hg_plain_url_session(url, size)
-        if sess is not None:
-            return sess
-    return None
-
-
-class _StreamSession:
-    """按 Range 逐块拉取加密 MP4，边下边解 CENC，供本地播放器直连。"""
-
-    def __init__(
-        self,
-        url: str,
-        content_key: bytes,
-        total: int,
-        moov_start: int,
-        moov: bytes,
-    ) -> None:
-        if len(content_key) != 16:
-            raise HongguoPluginError("CENC 密钥长度错误")
-        self.url = url
-        self.content_key = content_key
-        self.total = total
-        self.moov_start = moov_start
-        self.moov_plain = _rewrite_moov(moov)
-        self.moov_end = moov_start + len(moov)
-        self.samples = _sample_table(moov, moov_start)
-        self.offsets = [item[0] for item in self.samples]
-        self.created = time.time()
-
-    def expired(self) -> bool:
-        return time.time() - self.created > _STREAM_TTL_SECONDS
-
-    def _patch(self, buffer: bytearray, base: int) -> None:
-        end = base + len(buffer) - 1
-        index = max(bisect.bisect_right(self.offsets, base) - 1, 0)
-        while index < len(self.samples):
-            offset, size, initial_vector = self.samples[index]
-            index += 1
-            if offset > end:
-                break
-            if offset + size <= base:
-                continue
-            first = max(offset, base)
-            last = min(offset + size - 1, end)
-            skip = first - offset
-            counter = (
-                (int.from_bytes(initial_vector, "big") + skip // 16)
-                & ((1 << 128) - 1)
-            ).to_bytes(16, "big")
-            padding = skip % 16
-            plain = _aes_ctr_decrypt(
-                self.content_key,
-                counter,
-                b"\0" * padding + bytes(buffer[first - base : last - base + 1]),
-            )
-            buffer[first - base : last - base + 1] = plain[padding:]
-        if base < self.moov_end and end >= self.moov_start:
-            first = max(base, self.moov_start)
-            last = min(end, self.moov_end - 1)
-            buffer[first - base : last - base + 1] = self.moov_plain[
-                first - self.moov_start : last - self.moov_start + 1
-            ]
-
-    def read_range(self, start: int, end: int) -> bytes:
-        raw, _ = _range_get(self.url, start, end)
-        if not raw:
-            raise HongguoPluginError("媒体分片为空")
-        buffer = bytearray(raw)
-        self._patch(buffer, start)
-        return bytes(buffer)
-
-    def iter_range(self, start: int, end: int):
-        cursor = start
-        while cursor <= end:
-            stop = min(cursor + _STREAM_CHUNK - 1, end)
-            block = self.read_range(cursor, stop)
-            yield block
-            cursor += len(block)
-
-
-def _fresh_device_pair() -> tuple[str, str]:
-    return (
-        str(random.randint(10**17, 10**18 - 1)),
-        str(random.randint(10**17, 10**18 - 1)),
-    )
-
-
-# ---- 设备身份持久化 ----
-# 重启 App 后沿用同一台「已注册设备」，服务端信任随使用累积；
-# 每次都换新设备 = 永远零信任，容易撞风控限额（如只能看前几集）。
-_DEVICE_FILE = "hg_device.json"
-
-
-def _device_file_path() -> str:
-    try:
-        return os.path.join(_hg_cache_dir(), _DEVICE_FILE)
-    except Exception:
-        return ""
-
-
-def _load_persisted_device() -> dict[str, str] | None:
-    try:
-        path = _device_file_path()
-        if not path or not os.path.isfile(path):
-            return None
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        did = _text(data.get("device_id"))
-        iid = _text(data.get("install_id"))
-        if did.isdigit() and iid.isdigit() and did != "0" and iid != "0":
-            return {"device_id": did, "install_id": iid}
-    except Exception:
-        pass
-    return None
-
-
-def _persist_device(pair: Mapping[str, Any]) -> None:
-    try:
-        did = _text(pair.get("device_id"))
-        iid = _text(pair.get("install_id"))
-        path = _device_file_path()
-        if not (did and iid and path):
-            return
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"device_id": did, "install_id": iid}, fh)
-        os.replace(tmp, path)
-    except Exception:
-        pass
-
-
-def _is_empty_model_error(err: BaseException) -> bool:
-    text = str(err)
-    return (
-        "video_model 数据为空" in text
-        or "video_model 为空" in text
-        or "上游响应不是 JSON" in text
-        or "返回空响应" in text
-        or "播放模型没有清晰度" in text
-        or "播放模型缺少地址或密钥材料" in text
-    )
-
-
-def _register_device_pair() -> tuple[str, str] | None:
-    try:
-        import uuid as _uuid
-        openudid = "".join(random.choice("0123456789abcdef") for _ in range(16))
-        # 版本号与播放链路（APP_UA / _video_model 参数）保持一致：
-        # 同一设备注册时 73532、播放时 71332 的版本矛盾是服务端风控的明显异常点。
-        header = {"display_name": "红果免费短剧", "aid": 8662, "app_version": "7.1.3.32", "version_code": 71332, "manifest_version_code": 71332, "update_version_code": 71332, "channel": "update_64", "package": "com.phoenix.read", "app_language": "zh", "os": "Android", "os_version": "16", "os_api": 36, "device_model": "25053RT47C", "device_brand": "Redmi", "device_manufacturer": "Xiaomi", "cpu_abi": "arm64-v8a", "density_dpi": 520, "display_density": "xxhdpi", "resolution": "2772x1280", "language": "zh", "timezone": 8, "access": "wifi", "openudid": openudid, "clientudid": str(_uuid.uuid4()), "cdid": str(_uuid.uuid4()), "region": "CN", "tz_name": "Asia/Shanghai", "tz_offset": 28800, "sim_region": "cn", "device_platform": "android", "not_request_sender": 0, "is_system_app": 0, "sdk_flavor": "china", "rom": "OS2.0", "rom_version": "BP2A.250605.031.A3"}
-        body = json.dumps({"magic_tag": "ss_app_log", "header": header, "_gen_time": int(time.time() * 1000)}).encode("utf-8")
-        qs = urlencode({"req_id": str(_uuid.uuid4()), "_rticket": int(time.time() * 1000)})
-        resp = requests.post(
-            "https://log.snssdk.com/service/2/device_register/?" + qs,
-            data=body,
-            headers={"User-Agent": APP_UA, "Accept": "application/json", "Content-Type": "application/json; charset=utf-8"},
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        did = str(data.get("device_id_str") or data.get("device_id") or "")
-        iid = str(data.get("install_id_str") or data.get("install_id") or "")
-        if did.isdigit() and iid.isdigit() and did != "0" and iid != "0":
-            return did, iid
-    except Exception:
-        pass
-    return None
-
-
-def _rotate_stream_device() -> dict[str, str]:
-    registered = _register_device_pair()
-    if registered is not None:
-        device_id, install_id = registered
-        is_registered = True
-        _persist_device({"device_id": device_id, "install_id": install_id})
-    else:
-        device_id, install_id = _fresh_device_pair()
-        is_registered = False
-    pair = {"device_id": device_id, "install_id": install_id}
-    with _STREAM_LOCK:
-        stored = dict(pair)
-        stored["registered"] = is_registered
-        _STREAM_STATE["device"] = stored
-    return pair
-
-
-def _working_device_pair() -> dict[str, str] | None:
-    with _STREAM_LOCK:
-        pair = _STREAM_STATE.get("device")
-    if isinstance(pair, dict) and pair.get("device_id") and pair.get("install_id"):
-        return {"device_id": str(pair["device_id"]), "install_id": str(pair["install_id"])}
-    # 内存没有（App 刚重启）→ 恢复本机持久化的已注册设备，沿用旧身份而不是重开新号
-    persisted = _load_persisted_device()
-    if persisted is not None:
-        with _STREAM_LOCK:
-            stored = dict(persisted)
-            stored["registered"] = True
-            _STREAM_STATE["device"] = stored
-    return persisted
-
-
-_SIGN_LOCK = threading.Lock()
-_SIGN_PREF: dict[str, str | None] = {"mode": None}
-
-
-def _sign_modes_ordered() -> tuple[str, str]:
-    """自适应签名顺序：哪种签名最近一次成功，下次就先试哪种。
-    服务端风控策略会随时间翻转（2026-11-10 实测就从只认六神翻成只认海阔），
-    固定顺序意味着翻转后每次播放都白挨一次失败请求。"""
-    with _SIGN_LOCK:
-        pref = _SIGN_PREF["mode"]
-    return ("sixgod", "hiker") if pref == "sixgod" else ("hiker", "sixgod")
-
-
-def _sign_pref_mark(mode: str) -> None:
-    with _SIGN_LOCK:
-        _SIGN_PREF["mode"] = mode
-
-
-_EP_PREF: dict[str, bool | None] = {"single": None}
-
-
-def _ep_modes_ordered() -> tuple[bool, bool]:
-    """端点择优：multi_video_model 与 video_model 哪个最近成功就先用哪个。
-    2026-11-11：multi_ 已停服只回空包，single 生效；保留双端点自动切换，
-    服务端再翻回去也能无感跟上。"""
-    with _SIGN_LOCK:
-        pref = _EP_PREF["single"]
-    return (True, False) if pref else (False, True)
-
-
-def _ep_pref_mark(single: bool) -> None:
-    with _SIGN_LOCK:
-        _EP_PREF["single"] = single
-
-
-def _video_model_rotating(video_id: str, config: Mapping[str, Any]) -> dict[str, Any]:
-    last_err: BaseException | None = None
-    # 2026-11-10 18:39 真机取流实测（同一分钟里换 5 个 vid 各试 5 次、
-    # 两个 host 交替、每次现场注册新设备号，全部 HTTP 200 + 空体；80 秒后再试仍空，
-    # 而 5 分钟前同一个 vid 一次就回 23791 字节 JSON）证明：空体是站点侧成波出现的，
-    # 不是设备号被风控、也不是某个 vid 坏了。短重试只能抓住「波刚到尾巴」这种运气，
-    # 所以这里给 5 轮（每轮新设备号 + 两个 host 交替 + 逐步退避，总耗时压在 3 秒级），
-    # 拿不到就快速失败，由上层挂后台继续试，别让播放器干等十几秒。
-    for attempt in range(5):
-        # 每一轮按「端点（multi/single）× 签名（hiker/sixgod）」组合各打一次，
-        # 两组都优先上次成功的那种。兜底不只认「空体」——签名被风控或端点停服
-        # 时服务端也可能回 HTTP 4xx，任何非网络层错误都继续试下一组合。
-        modes = _sign_modes_ordered()
-        net_err = False
-        for single in _ep_modes_ordered():
-            if net_err:
-                break
-            if single:
-                endpoint = VIDEO_URL_SINGLE if attempt % 2 == 0 else VIDEO_URL_SINGLE_ALT
-            else:
-                endpoint = VIDEO_URL if attempt % 2 == 0 else VIDEO_URL_ALT
-            for idx, sign_mode in enumerate(modes):
-                try:
-                    model = _video_model(video_id, config, endpoint, sign_mode, single=single)
-                    _sign_pref_mark(sign_mode)
-                    _ep_pref_mark(single)
-                    return model
-                except Exception as err:
-                    last_err = err
-                    if isinstance(err, (requests.ConnectionError, requests.Timeout)):
-                        net_err = True
-                        break  # 断网/超时与签名、端点无关，交给外层换 host 重试
-                    if idx == 0:
-                        print("[红果] %s sign=%s 未通过（%s），换 %s 兜底" %
-                              ("video_model" if single else "multi_video_model",
-                               sign_mode, str(err)[:60], modes[1]))
-        try:
-            time.sleep(min(0.2 * (attempt + 1), 0.6))
-        except Exception:
-            pass
-        pair = _rotate_stream_device()
-        try:
-            config["device_id"] = pair["device_id"]
-            config["install_id"] = pair["install_id"]
-        except (TypeError, AttributeError):
-            config = pair
-    print("[红果] video_model 5 轮双签名均失败：%s" % str(last_err)[:120])
-    raise last_err if last_err is not None else HongguoPluginError("video_model 为空")
-
-
-# ===== 空体高峰期的后台重试 =====
-# 2026-11-10 实测：站点空体是成波来的（18:41~18:43 连续 16 次、跨 80 秒全空），
-# 在播放器那一次请求里死等救不回来。失败后挂一个后台线程按秒继续试，
-# 一旦拿到非空 JSON 就把会话放进缓存，用户再点一次立刻起播。
-_WARM_LOCK = threading.Lock()
-_WARM_ACTIVE: set = set()
-_WARM_WINDOW = 180.0
-_WARM_INTERVAL = 4.0
-
-
-def _warm_burst(video_id: str, config: Mapping[str, Any], quality: str) -> None:
-    key = "%s|%s" % (video_id, quality)
-    with _WARM_LOCK:
-        if key in _WARM_ACTIVE or len(_WARM_ACTIVE) >= 2:
-            return
-        _WARM_ACTIVE.add(key)
-
-    def _run() -> None:
-        deadline = time.time() + _WARM_WINDOW
-        try:
-            while time.time() < deadline:
-                time.sleep(_WARM_INTERVAL)
-                try:
-                    _stream_session(video_id, dict(config or {}), quality)
-                except Exception:
-                    continue
-                return
-        finally:
-            with _WARM_LOCK:
-                _WARM_ACTIVE.discard(key)
-
-    try:
-        threading.Thread(target=_run, daemon=True, name="hg-warm").start()
-    except Exception:
-        with _WARM_LOCK:
-            _WARM_ACTIVE.discard(key)
-
-
-def _stream_session(video_id: str, config: Mapping[str, Any], quality: str = "1080",
-                    force: bool = False) -> "_StreamSession":
-    quality = quality if quality in _QUALITY_LINE_NAME_TO_Q else "1080"
-    cache_key = "%s|%s" % (video_id, quality)
-    leader = False
-    event = None
-    if not force:
-        with _STREAM_LOCK:
-            sessions = _STREAM_STATE["sessions"]
-            for key in [key for key, item in sessions.items() if item.expired()]:
-                sessions.pop(key, None)
-            session = sessions.get(cache_key)
-        if session is not None:
-            return session
-        # 预热线程与播放器可能同时请求同一集；用 in-flight 事件去重，
-        # 避免重复拉 video_model 与 moov（冷启动 3~18s，重复会叠加首字节延迟）。
-        with _STREAM_LOCK:
-            inflight = _STREAM_STATE.setdefault("inflight", {})
-            event = inflight.get(cache_key)
-            leader = event is None
-            if leader:
-                event = threading.Event()
-                inflight[cache_key] = event
-        if not leader:
-            event.wait(_STREAM_INFLIGHT_WAIT)
-            with _STREAM_LOCK:
-                session = _STREAM_STATE["sessions"].get(cache_key)
-            if session is not None:
-                return session
-    last_err = None
-    try:
-        # 上游偶发抖动（同一集首次 502、重试即通）——冷启动这里做短重试。
-        for _attempt in range(3):
-            try:
-                model = _video_model_rotating(video_id, config)
-                rows = _video_list_from_model(model)
-                key_seed = _key_seed_from_model(model) or ""
-                # 按模型里真实存在的档位排，按与用户所选档的接近程度降序，绝不跳档乱配。
-                # _QTYPE_TO_Q 已覆盖 2160/1440，故 4K/2K 档也能参与排序。
-                avail: list = []
-                for _row in rows:
-                    _q = _QTYPE_TO_Q.get(str(_row.get("quality_type") or "")) if isinstance(_row, Mapping) else None
-                    if _q and _q not in avail:
-                        avail.append(_q)
-                if quality not in avail:
-                    avail.insert(0, quality)
-                _rank = {q: i for i, q in enumerate(_QUALITY_ORDER)}
-                _base = _rank.get(quality, 99)
-                avail.sort(key=lambda q: (0 if q == quality else 1, abs(_rank.get(q, 99) - _base)))
-                wanted_order = avail
-                seen_urls = set()
-                reason = "媒体会话创建失败"
-                probed = 0
-
-                def _take(sess: Any, want: str) -> Any:
-                    """缓存并按档位返回会话；真的降了档就在日志里说清楚。"""
-                    try:
-                        sess.quality = want
-                    except Exception:
-                        pass
-                    if want != quality:
-                        try:
-                            print(
-                                "[红果] %s 的%s档拿不到壳能解的编码，降到%s档播出"
-                                % (video_id, _Q_LABEL.get(quality, quality), _Q_LABEL.get(want, want))
-                            )
-                        except Exception:
-                            pass
-                    with _STREAM_LOCK:
-                        store = _STREAM_STATE["sessions"]
-                        while len(store) >= _STREAM_MAX_SESSIONS:
-                            store.pop(next(iter(store)), None)
-                        store[cache_key] = sess
-                    return sess
-
-                for want in wanted_order:
-                    # _select_quality 返回的是这一档实际命中的清晰度（可能低于所选档），
-                    # 后面所有判断都要按"实际拿到的档"来走，不能按"想要的档"。
-                    actual, item = _select_quality(rows, want)
-                    # 这一档是 ByteVC2：只在这一档上要标准 hvc1，不跨档串
-                    if _hg_entry_is_bytevc2(item):
-                        plain_session = None
-                        try:
-                            plain_session = _hg_plain_session(model, actual, strict=True)
-                        except Exception:
-                            plain_session = None
-                        if plain_session is not None:
-                            return _take(plain_session, actual)
-                        reason = "该档只有 bytevc2，同档 hvc1 也没取到 q=%s" % want
-                        continue
-                    # 这一档本来就是标准编码：走解密路，验不过再回同一档取直通
-                    raw_url = _media_url(item)
-                    spade = _spade_value(item)
-                    if not raw_url:
-                        reason = reason if reason != "媒体会话创建失败" else "播放模型缺少地址或密钥材料 q=%s" % want
-                        continue
-                    if raw_url in seen_urls:
-                        continue
-                    seen_urls.add(raw_url)
-                    url = raw_url
-                    if key_seed:
-                        try:
-                            url = _decrypt_spade_url(raw_url, key_seed) or raw_url
-                        except HongguoPluginError:
-                            url = raw_url
-                    # 这一档上游没有加密材料（gear_des_key 是 1:normal、无 encrypt_info）：
-                    # 本来就是未加密直链，直通转发即可，不能再当成「缺密钥」判失败
-                    if not spade:
-                        plain_url_session = _hg_plain_url_session(url, _hg_entry_size(item))
-                        if plain_url_session is not None:
-                            return _take(plain_url_session, actual)
-                        reason = "该档未加密但验不过标准编码 q=%s" % want
-                        continue
-                    total = 0
-                    moov = b""
-                    moov_start = 0
-                    try:
-                        total, moov_start, moov = _fetch_moov(url)
-                    except Exception:
-                        total, moov = 0, b""
-                    if total and _moov_has_video_track(moov):
-                        session = _StreamSession(url, derive_content_key(spade), total, moov_start, moov)
-                        # 解密后吐给播放器的视轨必须是他认得的编码，bvc2 这种一律不交
-                        _sfc = _hg_moov_fourcc(session.moov_plain)
-                        if not _sfc or _sfc in _DECODABLE_ENTRIES:
-                            return _take(session, actual)
-                        reason = "视轨编码 %s 壳解不了 q=%s" % (_sfc.decode("latin-1"), want)
-                    else:
-                        reason = "该清晰度没有视轨 q=%s" % want
-                    probed += 1
-                    plain_session = None
-                    try:
-                        plain_session = _hg_plain_session(model, actual, strict=True)
-                    except Exception:
-                        plain_session = None
-                    if plain_session is not None:
-                        return _take(plain_session, actual)
-                    if probed >= 3:
-                        break
-                # 全部档位走不通：备用接口(fallback_api)直通兜底——那边低清是标准 hvc1，
-                # 是壳唯一解得动的编码；此时允许跨档（strict=False），宁可降档也要能播。
-                plain_session = None
-                try:
-                    plain_session = _hg_plain_session(model, quality, strict=False)
-                except Exception:
-                    plain_session = None
-                if plain_session is not None:
-                    return _take(plain_session, quality)
-                raise HongguoPluginError(reason)
-            except Exception as err:
-                last_err = err
-                try:
-                    time.sleep(0.4 * (_attempt + 1))
-                except Exception:
-                    pass
-        if last_err is not None:
-            raise last_err
-        raise HongguoPluginError("媒体会话创建失败")
-    finally:
-        if leader and event is not None:
-            with _STREAM_LOCK:
-                _STREAM_STATE.get("inflight", {}).pop(cache_key, None)
-            event.set()
-
-
-_RANGE_UNSATISFIABLE = "unsatisfiable"
-
-def _parse_range(value: str, total: int) -> Any:
-    """解析 Range 头。返回 (start, end)、None（忽略）或 _RANGE_UNSATISFIABLE。"""
-    text = (value or "").strip().lower()
-    if not text.startswith("bytes="):
-        return None
-    spec = text[6:].split(",")[0].strip()
-    if "-" not in spec:
-        return None
-    left, right = spec.split("-", 1)
-    if not left:
-        if not right.isdigit():
-            return None
-        length = min(int(right), total)
-        if not length:
-            return _RANGE_UNSATISFIABLE
-        return total - length, total - 1
-    if not left.isdigit():
-        return None
-    start = int(left)
-    end = int(right) if right.isdigit() else total - 1
-    end = min(end, total - 1)
-    if start >= total or start > end:
-        return _RANGE_UNSATISFIABLE
-    return start, end
-
-
-class _PlainSession:
-    """直通会话：上游是标准 hvc1 MP4（未加密），按 Range 原样转发。"""
-
-    def __init__(self, url: str, total: int) -> None:
-        self.url = url
-        self.total = int(total)
-        self.created = time.time()
-
-    def expired(self) -> bool:
-        return time.time() - self.created > _STREAM_TTL_SECONDS
-
-    def iter_range(self, start: int, end: int, chunk: int = 512 * 1024):
-        position = start
-        while position <= end:
-            stop = min(end, position + chunk - 1)
-            last_error = None
-            block = None
-            # 轻量重试: 网络抖动就地消化, 避免升级到昂贵的整会话重建
-            for attempt in range(3):
-                if attempt:
-                    time.sleep(0.5 * attempt)
-                try:
-                    response = requests.get(
-                        self.url,
-                        headers={
-                            "Range": "bytes=%d-%d" % (position, stop),
-                            "User-Agent": MEDIA_UA,
-                            "Referer": "https://novel.snssdk.com/",
-                        },
-                        timeout=30,
-                        stream=True,
-                    )
-                except requests.RequestException as error:
-                    last_error = error
-                    continue
-                try:
-                    if response.status_code not in (200, 206):
-                        raise HongguoPluginError("直通上游返回 %s" % response.status_code)
-                    block = b"".join(response.iter_content(64 * 1024))
-                    expected = stop - position + 1
-                    if response.status_code == 206 and len(block) < expected:
-                        raise HongguoPluginError(
-                            "直通分片长度不足 %d/%d" % (len(block), expected))
-                    last_error = None
-                    break
-                except (requests.RequestException, HongguoPluginError) as error:
-                    last_error = error
-                    block = None
-                finally:
-                    response.close()
-            if last_error is not None:
-                raise last_error
-            if block:
-                yield block
-            position = stop + 1
-
-
-
-class _StreamHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    server_version = "hg-stream"
-
-    def log_message(self, *args: Any) -> None:
-        return None
-
-    def _params(self) -> dict[str, str]:
-        parsed = urlparse(self.path)
-        query = parse_qs(parsed.query)
-        video_id = (query.get("vid") or query.get("id") or [""])[0]
-        if not video_id:
-            video_id = parsed.path.rsplit("/", 1)[-1].split(".")[0]
-        return {
-            "vid": video_id if video_id.isdigit() else "",
-            "quality": (query.get("q") or ["1080"])[0],
-            "device_id": (query.get("did") or [""])[0],
-            "install_id": (query.get("iid") or [""])[0],
-        }
-
-    def _fail(self, code: int, message: bytes) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(message)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
-        try:
-            self.wfile.write(message)
-        except OSError:
-            pass
-
-    def do_HEAD(self) -> None:  # noqa: N802 - 标准库回调命名
-        self._serve(body=False)
-
-    def do_GET(self) -> None:  # noqa: N802 - 标准库回调命名
-        self._serve(body=True)
-
-    def do_OPTIONS(self) -> None:  # noqa: N802 - 标准库回调命名
-        # WebView/网页播放器(如 WebHTV)带 Range 的 fetch 会先发 CORS 预检,
-        # 不回应预检请求会被浏览器直接拦截——表现为永远"正在获取播放信息"。
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
-        # Chrome Private Network Access: 公网页面访问 127.0.0.1 必须带此头
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Max-Age", "86400")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-        self.close_connection = True
-
-    def _serve_danmaku(self, body: bool) -> None:
-        """本机弹幕路由：/hg_dm?vid=..&sid=..&fmt=xml|json，/hg_dm_debug 自检。"""
-        parsed = urlparse(self.path)
-        query = parse_qs(parsed.query)
-        vid = (query.get("vid") or query.get("id") or [""])[0]
-        sid = (query.get("sid") or [""])[0]
-        fmt = ((query.get("fmt") or ["xml"])[0] or "xml").lower()
-        did = (query.get("did") or [""])[0]
-        iid = (query.get("iid") or [""])[0]
-        if not str(vid).isdigit():
-            self._fail(400, b"missing vid")
-            return
-        req_vid = str(vid)
-        if not sid:
-            sid = _dm_series_of(req_vid)
-        # ★ 切集后壳子仍来拉首次进播放页那个 URL, 直接按 URL 的 vid 取数
-        #   就会一直是上一集弹幕。改判为「最近一次 /hg.mp4 实际起播的集」:
-        #   同剧、且该流请求在 10 分钟内才认, 避免串到别的剧或旧会话。
-        try:
-            with _DM_LOCKS:
-                if _DM_LAST_REQ.get("vid") != req_vid:
-                    # URL 的 vid 变了 = 壳子重新解析过弹幕地址(新会话/换剧), 作废旧流标记
-                    _DM_LAST_REQ["vid"] = req_vid
-                    _DM_STREAM["vid"] = ""
-                    _DM_STREAM["t"] = 0.0
-                cur_vid = str(_DM_STREAM.get("vid") or "")
-                cur_at = float(_DM_STREAM.get("t") or 0.0)
-            if (cur_vid.isdigit() and cur_vid != req_vid
-                    and time.time() - cur_at < 600):
-                cur_sid = _dm_series_of(cur_vid) or sid
-                if cur_sid and (not sid or cur_sid == sid):
-                    vid, sid = cur_vid, cur_sid
-        except Exception:
-            pass
-        try:
-            _DM_HIT[vid] = time.time()
-            _trim_store(_DM_HIT, cap=512, max_age=86400)
-        except Exception:
-            pass
-        _prior = _dm_state(vid)
-        if not (_prior.get("items") or []) and _prior.get("error"):
-            # 上次是失败（多半撞了限流），播放器这次真来要，就再试一次
-            state = _dm_get(vid, sid, did, iid, wait=min(_DM_WAIT, 10), force=True)
-        else:
-            state = _dm_get(vid, sid, did, iid, wait=_DM_WAIT)
-        items = state.get("items") or []
-        if parsed.path.rstrip("/").endswith("debug"):
-            payload = {
-                "vid": vid, "sid": sid, "count": len(items),
-                "error": state.get("error") or "", "ts": state.get("t") or 0,
-                "head": items[:3],
-            }
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            ctype = "application/json; charset=utf-8"
-        elif fmt == "json":
-            data = _dm_to_json(items)
-            ctype = "application/json; charset=utf-8"
-        else:
-            data = _dm_to_xml(vid, items)
-            ctype = "application/xml; charset=utf-8"
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if not body:
-            return
-        try:
-            self.wfile.write(data)
-        except OSError:
-            pass
-
-    def _serve(self, body: bool) -> None:
-        route = urlparse(self.path).path
-        if route.startswith("/hg_dm"):
-            self._serve_danmaku(body)
-            return
-        if not route.endswith(".mp4"):
-            self._fail(404, b"not found")
-            return
-        params = self._params()
-        if not params["vid"]:
-            self._fail(400, b"missing vid")
-            return
-        try:
-            _DM_STREAM_HIT[str(params["vid"])] = time.time()
-            _trim_store(_DM_STREAM_HIT, cap=512, max_age=86400)
-        except Exception:
-            pass
-        # ★ 这一集真正起播：标记当前流集并后台预热其弹幕，切集弹幕靠它纠正旧 URL
-        try:
-            _dm_mark_stream(params["vid"])
-        except Exception:
-            pass
-        try:
-            session = _stream_session(
-                params["vid"],
-                {
-                    "device_id": params["device_id"],
-                    "install_id": params["install_id"],
-                },
-                params["quality"],
-            )
-        except Exception as exc:
-            # 把真实原因回吐给壳的播放日志，避免只看到一句没头没脑的
-            # media session failed 就去猜是源写错了。
-            reason = str(exc or "").strip() or exc.__class__.__name__
-            # 空体是成波来的：这里快速失败，同时挂后台继续试，用户过 1 分钟再点就命中缓存
-            if _is_empty_model_error(exc if isinstance(exc, BaseException) else Exception(str(exc))):
-                try:
-                    _warm_burst(
-                        params["vid"],
-                        {"device_id": params["device_id"], "install_id": params["install_id"]},
-                        params["quality"],
-                    )
-                    reason = reason + "（站点正处在空体高峰，后台已在自动重试，过 1 分钟再点一次即可）"
-                except Exception:
-                    pass
-            self._fail(502, ("media session failed: " + reason).encode("utf-8"))
-            return
-        raw_range = self.headers.get("Range") or ""
-        requested = _parse_range(raw_range, session.total)
-        if requested is _RANGE_UNSATISFIABLE:
-            self.send_response(416)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Range", "bytes */%d" % session.total)
-            self.send_header("Content-Length", "0")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            return
-        start, end = requested if requested else (0, session.total - 1)
-        self.send_response(206 if requested else 200)
-        self.send_header("Content-Type", "video/mp4")
-        self.send_header("Accept-Ranges", "bytes")
-        # CORS: 网页/WebView 播放器的 fetch 需要, 原生播放器会忽略, 无副作用
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Expose-Headers",
-                         "Content-Range, Content-Length, Accept-Ranges, Content-Type")
-        self.send_header("Content-Length", str(end - start + 1))
-        if requested:
-            self.send_header(
-                "Content-Range",
-                "bytes %d-%d/%d" % (start, end, session.total),
-            )
-        self.end_headers()
-        self.close_connection = True
-        if not body:
-            return
-        # 断点续传式喂流: 上游分片失败(签名 URL 过期/网络抖动)时强制重建会话
-        # 拿新 URL, 从已发出的字节位置继续, 播放器无感知——根治"播到一半断流"。
-        position = start
-        rebuilds = 0
-        expected_total = session.total
-        try:
-            while position <= end:
-                try:
-                    for block in session.iter_range(position, end):
-                        self.wfile.write(block)
-                        position += len(block)
-                except (BrokenPipeError, ConnectionResetError):
-                    raise
-                except Exception:
-                    rebuilds += 1
-                    if rebuilds > 4:
-                        raise
-                    try:
-                        session = _stream_session(
-                            params["vid"],
-                            {
-                                "device_id": params["device_id"],
-                                "install_id": params["install_id"],
-                            },
-                            params["quality"],
-                            force=True,
-                        )
-                    except Exception:
-                        time.sleep(0.6)
-                        continue
-                    if session.total != expected_total:
-                        raise HongguoPluginError("重建会话后媒体长度不一致")
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
-        except Exception:
-            self.close_connection = True
-
-
-
-
-
-# ============ REMOTE SIGNER FALLBACK (2026-11-26, kstore 漫剧|小红同源) ============
-# 上游取流签名外包给远程服务：本地 envelope 签名失败时用它兜底拿 video_model。
-# 鉴权: HMAC-SHA256("POST\n<path>\n\n<sha256(body)>\n<ts>\n<nonce>\n<client>", secret)
-# 服务端直接返回签好的请求包(method/url/headers/body_base64)，本源原样打上游，
-# 拿到 video_model 后走与本地签名完全相同的 CENC 解密链。
-_RS_API = "http://211.101.237.42:8788"
-_RS_CLIENT = "java-client"
-_RS_SECRET = "7683cfa39c6fc5e700b34ffc022eea016a85c6ff641b70cc1c9f1bd09b0b6f92"
-_RS_TOKEN_FILE = os.path.join(tempfile.gettempdir(), "hg_remote_profile.json")
-_RS_STATE = {"token": "", "exp": 0, "at": 0.0, "fails": 0}
-_RS_TOKEN_TTL = 20 * 86400  # 注册令牌约 30 天有效，提前续期
-_RS_FAIL_COOLDOWN = 300.0   # 连续失败冷却，避免每集都注册
-
-
-def _rs_load_token():
-    if _RS_STATE["token"] and _RS_STATE["exp"] > time.time() + 60:
-        return _RS_STATE["token"]
-    try:
-        with io.open(_RS_TOKEN_FILE, encoding="utf-8") as f:
-            d = json.load(f)
-        tok = str(d.get("token") or "")
-        exp = float(d.get("exp") or 0)
-        if tok and exp > time.time() + 60:
-            _RS_STATE["token"] = tok
-            _RS_STATE["exp"] = exp
-            return tok
-    except Exception:
-        pass
-    return ""
-
-
-def _rs_save_token(tok, exp):
-    _RS_STATE["token"] = tok
-    _RS_STATE["exp"] = float(exp)
-    try:
-        tmp = _RS_TOKEN_FILE + ".tmp"
-        with io.open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"token": tok, "exp": exp}, f)
-        os.replace(tmp, _RS_TOKEN_FILE)
-    except Exception:
-        pass
-
-
-def _rs_sign_json(path, body):
-    raw = json.dumps(body or {}, separators=(",", ":")).encode("utf-8")
-    ts = str(int(time.time() * 1000))
-    nonce = uuid.uuid4().hex
-    sha = hashlib.sha256(raw).hexdigest()
-    sign_str = "POST\n%s\n\n%s\n%s\n%s\n%s" % (path, sha, ts, nonce, _RS_CLIENT)
-    sig = hmac.new(_RS_SECRET.encode("utf-8"), sign_str.encode("utf-8"),
-                   hashlib.sha256).hexdigest()
-    headers = {"Content-Type": "application/json; charset=utf-8",
-               "X-Huolong-Client": _RS_CLIENT, "X-Huolong-Time": ts,
-               "X-Huolong-Nonce": nonce, "X-Huolong-Sign": sig}
-    r = requests.post(_RS_API + path, data=raw, headers=headers, timeout=10)
-    if r.status_code < 200 or r.status_code >= 300:
-        raise RuntimeError("rs HTTP %s" % r.status_code)
-    d = r.json()
-    _code = d.get("code")
-    try:
-        _code = int(_code) if _code is not None else -1
-    except Exception:
-        _code = -1
-    if _code != 0:
-        raise RuntimeError("rs %s" % str(d.get("code") or d.get("message"))[:40])
-    return d.get("data") or {}
-
-
-def _rs_envelope(data):
-    method = str(data.get("method") or "GET").upper()
-    url = str(data.get("url") or "")
-    if not url:
-        raise RuntimeError("rs envelope no url")
-    hdr = dict(data.get("headers") or {})
-    bb = data.get("body_base64")
-    body = base64.b64decode(str(bb)) if bb else str(data.get("body") or "").encode("utf-8")
-    exp = int(data.get("expires_at_ms") or 0)
-    return method, url, hdr, body, exp
-
-
-def _rs_execute(env):
-    method, url, hdr, body, exp = env
-    if exp and exp <= int(time.time() * 1000) + 500:
-        raise RuntimeError("EXPIRED_ENVELOPE")
-    r = requests.request(method, url, headers=hdr, data=body if method == "POST" else None,
-                         timeout=12)
-    enc = str(r.headers.get("Content-Encoding") or "").lower()
-    raw = r.content
-    if enc == "gzip" and raw[:2] == bytes((0x1F, 0x8B)):
-        try:
-            raw = gzip.decompress(raw)
-        except Exception:
-            pass
-    elif enc == "deflate" and raw[:1] == bytes((0x78,)):
-        try:
-            raw = zlib.decompress(raw)
-        except Exception:
-            pass
-    if r.status_code < 200 or r.status_code >= 300:
-        raise RuntimeError("upstream HTTP %s" % r.status_code)
-    return raw
-
-
-def _rs_register():
-    """prepare -> 打上游注册 -> complete 换 profile_token（约30天有效）"""
-    d = _rs_sign_json("/device/v1/hongguo/prepare", {})
-    tok_reg = str(d.get("registration_token") or "")
-    req = d.get("request")
-    if not tok_reg or not req:
-        raise RuntimeError("rs prepare empty")
-    env = _rs_envelope(req)
-    method, url, hdr, body, _ = env
-    r = requests.request(method, url, headers=hdr,
-                         data=body if method == "POST" else None, timeout=12)
-    enc = str(r.headers.get("content-encoding") or "").lower()
-    dec = r.content
-    if enc == "gzip" and dec[:2] == bytes((0x1F, 0x8B)):
-        try:
-            dec = gzip.decompress(dec)
-        except Exception:
-            pass
-    elif enc == "deflate" and dec[:1] == bytes((0x78,)):
-        try:
-            dec = zlib.decompress(dec)
-        except Exception:
-            pass
-    d2 = _rs_sign_json("/device/v1/hongguo/complete", {
-        "registration_token": tok_reg,
-        "status_code": r.status_code,
-        "content_encoding": "" if dec == r.content else enc,
-        "response_base64": base64.b64encode(dec).decode("ascii"),
-    })
-    tok = str(d2.get("profile_token") or "")
-    if not tok:
-        raise RuntimeError("rs complete no token")
-    exp = int(d2.get("expires_at_ms") or 0) / 1000.0
-    _rs_save_token(tok, exp)
-    return tok
-
-
-def _rs_token():
-    tok = _rs_load_token()
-    if tok:
-        return tok
-    now = time.time()
-    if _RS_STATE["fails"] > 0 and now - _RS_STATE["at"] < _RS_FAIL_COOLDOWN:
-        return ""
-    try:
-        tok = _rs_register()
-        _RS_STATE["fails"] = 0
-        _RS_STATE["at"] = now
-        return tok
-    except Exception:
-        _RS_STATE["fails"] += 1
-        _RS_STATE["at"] = now
-        return ""
-
-
-def _rs_video_model(vid):
-    """远程签名取 video_model；返回与 _video_model 同结构的 dict 或 None"""
-    tok = _rs_token()
-    if not tok:
-        return None
-    for action in ("play", "play_tab"):
-        try:
-            data = _rs_sign_json("/sign/v1/hongguo/%s" % action,
-                                 {"vid": str(vid), "content_type": 1,
-                                  "profile_token": tok})
-            raw = _rs_execute(_rs_envelope(data))
-            j = json.loads(raw.decode("utf-8", "replace"))
-            _jcode = j.get("code")
-            try:
-                _jcode = int(_jcode) if _jcode is not None else -1
-            except Exception:
-                _jcode = -1
-            if _jcode != 0:
-                continue
-            d = j.get("data") or {}
-            vm = d.get("video_model")
-            if not vm and action == "play_tab":
-                vmd = d.get("video_model_data") or {}
-                if isinstance(vmd, dict):
-                    vm = (vmd.get(str(vid)) or {}).get("video_model")
-            if isinstance(vm, str):
-                vm = json.loads(vm)
-            if isinstance(vm, dict) and (vm.get("video_list") or
-                                        (vm.get("dynamic_video") or {}).get("dynamic_video_list")):
-                _RS_STATE["fails"] = 0
-                return vm
-        except Exception:
-            continue
-    return None
-# ================== END REMOTE SIGNER FALLBACK ====================
-
-
-def _start_stream_server() -> int:
-    with _STREAM_LOCK:
-        if _STREAM_STATE["port"]:
-            return int(_STREAM_STATE["port"])
-        for port in range(_STREAM_PORT_RANGE[0], _STREAM_PORT_RANGE[1]):
-            try:
-                server = ThreadingHTTPServer(("127.0.0.1", port), _StreamHandler)
-            except OSError:
-                continue
-            server.daemon_threads = True
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            _STREAM_STATE["port"] = port
-            _STREAM_STATE["server"] = server
-            return port
-    return 0
-
-def _b64(value: str) -> bytes:
-    text = _text(value)
-    text += "=" * (-len(text) % 4)
-    try:
-        return base64.b64decode(text)
-    except (ValueError, binascii.Error):
-        return base64.urlsafe_b64decode(text)
-
-def _branch_one_bytes() -> bytes:
-    if not hasattr(_branch_one_bytes, "value"):
-        _branch_one_bytes.value = lzma.decompress(base64.b85decode(_BRANCH_ONE_B85))
-    return _branch_one_bytes.value
-
-_BRANCH_ONE_B85 = (
-    '{Wp48S^xk9=GL@E0stWa761SMbT8$j;R-wN{#^houf7QIIVU7<Ew*6C3?&vQR7`VixMIZH9HyzSRN)dgt5HsOFl)*@6hSxGmq5aA'
-    'QqcTJ>uEXt3ca?@+^++8<`vdWaS1a!^(@3piHN^UDea^utz&m68PwK)la*43U*mNYT~Az3vWRR9M@u9%`>|`oTuVAm{6Xbi7<B{L'
-    '+9%}E{{R4tW;N$iTuuPgJ`u;tZ?qE#6f{J&gM{zloCXZoG-hquoMj#I1srY?B&~p9xgbUzb@!5*4S7ma&y#>iUoW)6rJ_BOyLIpL'
-    'xODyDEOHDUy)Hr^$hEEodD$hbGrZQIEu8`Tb_H;~Z>VMWKW5~p-hONtZJoi*u&tO=m69!Z>V7E`+W`F%rB6Z`>9J*SJ%Azqgna;j'
-    'pyLxZi;ycJaM~j<o%H|7!w`?YyEm7i6pMnWxuw4z`~B6UKR|wY@2gl<iXrJDd{_1*$qp;ibMN}xIL<*Gi$aI_ToO8niDZ|W6uz1!'
-    '%)Ofu3qfRq1h1p__0g|vqG(?;aP76#`-*@WsTbSc98!AL83wt_4q^NHqSkY?D&ko53i_{F9n~l_{x^5C{H|fMAIX4f`wb7ERjZ3y'
-    '+#;VMHu5P=Jv3&yp^-ASDTXYC%$TxN7n?j-=xsY0676yMQ)eWeYkG3JD<>_>t{HhAIxC^4(?8&VcUx=ux(qrgcIAXU5Yosc?z1$('
-    'FqfP|)2$ve(&}uw;(uxdO>E6dMMn^`79eTmC_B=qkOB^y=1A8sQi<MgW~fDdW0t4{^<IjM^J?x<&Z1M)pYO&uEA!yRw?Np_Eoi{o'
-    'V9dD%VA6x*g>j#h5;4}+#ILn~##Qh5V8-%l`Cgcy0u7DR!N$07Q0#BWZ9icP<a5UiL*HS#iW;QiR{)ut8&c9ibCtR^s-hvxT<B5I'
-    'pZF*<3Mz685I{5Bn03e7@&D%xea0+oBiI=#Ay^38D377%<QuMZ-O*%Tv;8|=X7k@BR9~m7iE|@?x%zlQ3NE968S;+Y@OKTIO1nRQ'
-    '%$PlmG26EWG&hsL(A8Kvzr*S5Ay&gwR^Qs5EP|lmJc;6eX{5+3>-W3P^XQYY)|Xa<5v$^`p|naVLW^*4x>oTf$}?2%{6bD};l{wp'
-    'UXx&>{O<J~x}|>(!V18p93xBW_5+H#yeu03vRjESLXD$A9{yVQwj)I(NohO>ORrTjPEA{?DAU0dxSX!K7471{McHXwNi-H;o*fS{'
-    'A^u%?y|GH!Rj#yLuLt`!o<Kf)Y(ZpN4Tz3<fO`#$DE7bF-%oqDst*3_DWg8nZiEfL0Og$<i9XRgsx?2^G>t{jYLYX|a)tAG>|ahQ'
-    '(CvT4r8nG+e1c=US5#<;4qieQKmF}v#Lir5E|do?DhNZDSa32d|8J@+jja&PG#}{s>QAtW@PV$U?q=(1XE9c#V$_wg+bp&V&B)eE'
-    'w|E7%&@=fW46%KQT|hx-6(^7@;GSAuQiVAKWj{$=N<Dko+Tu^~&_g4k&tWyT+RiABes%c{2GlZizn~-ml%l&HeCQ7Y89{*{FhFJ$'
-    '%A0T5Ok9YTqU!Y`FOD0Vll<93GAUvEw{f##S5Na@_<&-g^C8;XNP;Jns4P4`9G&OuVy9F{ye}9pZXFBGaV{9GqWseFXXDkv-Jtr#'
-    'X`v5*<V}u7WzA@LlIItpV&L%Dnu!B`Tlz^fO$|&4Ecr^f5@l|Pk*?l`Q0k`=`(J9}mTP!oxXK|5+g>iFaV|-^t;>U+e*p}pUxsGg'
-    'R<;C@A<@#B?1bIdg$yI+yA6AxY23cPa12A79#Fv)!=h0N+GRs0Kg078`}Jx76kkmF2?7`fU$Lt8m3@5>LUp7)McaOF3%leJQMA(V'
-    'z#j;PC$N!2YwiDp$FdZE3B6)aNBYUa(TNaoy8X~=byBHab^*nv9%*}Rf54ca_b0AXoR_G3a@6Q#ZFpU^6?~3S9&n|oyDT=y+-aSh'
-    'n_@mxq0;KkI{N4=aOj0w-G;T1{5|jUk~rpYu}~n&xeXONR{x@w=wxoIjOh3^cwp6#*_zNzKwGmt%gS9r?F8cMjKT$lB|br+51yB2'
-    '=wZV7fy7D{`(29#`6Q#QIa%hm)is>KD_ry#_H*-F*|Z?%Qv8Wrj@X=do{p=*x3Fz@7wS7@0b~~-n@Ufde^yLqtQCm?0O`Da6nn-j'
-    'r9Pog2fjAFwY<gel`&!+$DANDLZf`IKhg4BZGPdEYX1n!8rS+gQ7lP{?{KO45vsUu2dS7*+lGbck?L*-g91mpEav%V%JY1;m@7bb'
-    '!~8*@(PmIx$hM4)kQD#-N9l_sU8UpQyq;#!2cR64Gr9}3BImqV(P!p6uw?K%E^%~`2F*P-WIQ3uw-kIk4m<8@RYF5W+XhoQx`p6k'
-    '+9I#{E}8>IJkyQ%q6436nF9t#Lsz;}b$hp5{_)$_DwZec8D&xJpU4!-(s}b112NIK72XtvrrGX22}y~3_iro{&MnhETA+DaK?Xi('
-    'Q0J_&dFeJ5#7fK#kt7e^e@c1D7iOsd7Y$~wsRTJ#qi|^(h#yWd2}FIU8B9IG^z<X74^tO-6ur(^CZ13AW`UFbC{Pe%@)oIN45MqI'
-    'PHdq9D!Kbze*P?h!OC)3qiB!l?49WS?)rHvoGtFxap`)w1=tf8AMQ5IfrG3!9*(uQp>&-907)*(j!(qXjiLbP^#}@|w33k4F~`7m'
-    'K~fLbR%d?z%hl(M*M#B6)+ez&D3$JDYg5AF2vDMPEE2G;dt-P!gtE!qaJ41%TjxghS@IBUwUEIbBB|AJ4?hq}BLavJ+^|F^sE80o'
-    'uLA?B96n!Yic+9jWQ6baLx|+P0BjCKJP6CmKDt5GssWs1oekHG4ifxLAKG`*ebaE=-5kobMB}Pz;R0REqN-x}q3%W$B*jB?E{A%B'
-    '2MhzK1%uoumz1tpa`{9cjKqgYo(@1|z(N)PeGvIibln>rkSAlt;@TjZ46mVE-PxOR1;;0DloppysYZl<liKBRKRt?9$YPa;+3T}O'
-    'tk(2rC{(dZQ`ym+rqP^|wr0OI>e6G|A!P|?bB1T7wCbzf01t(nEUGrFWjeMlraZ}~O%Xn~3S`Ij?3XhZJj44r^n=^V1+N&4lbxGo'
-    '0!x)@u1Oh2G558Kzoz_xRv^@R+Sg`Cz7G*Hrru<u)3M&MHearUo8*q=Tm|q>F#dZW2&@Gr5H7wXs&LAz?4wE7`UwBTRkeMY-w&~x'
-    'xYPt=bzf(89ffpeR@daZBH>+i&9AQXz8Ag>QY~)CA!cmHgH<ADaviZ)5dYJuj+}hxlHaonh`lzE$v|TZ2F?t}1iK6w3;xx3i`k5E'
-    '3fT8$h)$9gl59pjn9!Wyy(CiSm)fITqjj_HC6bB*xqNUV@F%^;AJG{&N#upHz)q{2eGtJ{3Vt*~?n6mbI5?3tt&&kjlS^Jk`5AKk'
-    'stC&F!}ev&(y?w&Bj#pL<xuFqZlgCPdA=?Pv0St5C9@`p^%+}>PV`CM4&WXiAA=p%;HSE^I8hyHb@HbJlKm9(B<&rvxIdWJ!Ra`W'
-    'hBT1d#{e#>cz9y9sU9Z>FD5Whu?djyd$z^Ls@m~rs_#3A*V$?hFlmO6p0uz~8wP--L+&#T9-XiXKJ4AQ%8r0jK1b6h*9Wi$-*5_l'
-    'O#gg!K%y%um(KnRmO)=2JlcF+X}hP7Gn{v@AW+9!+?D4&s3dzwJ?<}0CzFsHw)I`q@f#x}7%g)SCviR=d%M!Rmu0E64)p8)od~J;'
-    '`uAVx3hx(ZmT&ZB5FN_#N-S9Eo!g%GuzQb%boa1Ar5RHkT*|?FDT530rxbxdzA|UYb0wSBm%7Qn@nee@gz=>xU=<{_-qSfw5uiL;'
-    'Mw2t@X*I@v5gyeO;Azw^vnq!jZL<eeC#YGoyR%FFGgKx7>CTY%Y{$jEnTUhmlE>vWa&xR^daeIgtPS9t@UxM+5D(jQtQ_K#m>{iU'
-    'O?L(Lsk3<&K&Ums!V4(!0{&6z@!u^0I%2ikvMuCv?M%o^RU4iL9Ul=Tq`Qq@Y|gl{oFV~Pg{3!t#0?>Pb^@f|3o+DkcL3`=U&&99'
-    'n1ipU;k(6$Nz26d3+X9kD2Xa;);f=qm`iT8!@&Qu*cJ5i_@Hd;W4ON2#^@~rt|oiREpd1zc0fLvL#d((Kta6BI3vAn-V@xZV6?gw'
-    'BF+>*#3Zvm$iZ0&*L4xFf>P65Fs@w&+C#wM^s41lRJlT>3OUK+H|^M(l{gmrAm#*VIo*I{)6)`Nzr6!nmw#7l;a=;Tn6ly2vS7=!'
-    '4~fE_r9)9&$7RnSmaUHleEM)gsGR)UePI2Z;ewO0?U{4Hj^NSpP?ZKTS1ny~#up6i*JvMIBxfjm6!LI8GWXS)_4~GP0Tc`k@RHlb'
-    '?H*yz0Ro+%R`J|{HtsE%xxbx|k*{5o_xZfD-4bteruCah1ep@1vlv6^uCy1}`{fpW42@`+Mu;V?l$yPujd?<|dg(yXnEsC)#1?($'
-    'zKI!)WJ{_o-+z`%>g@GCWa}v981h|wyGx=%oNo$4GCZGs6t-$my{R~~VT)-|t0xOmFH*mG*~zgs#tB&P;ZmopQC~^2%k>{0d<p}3'
-    'yiuQU#kl%qM@J@o1s$0?AI$+a`tuRJtV4h2xCDaOMA266*nM}E2{;$JcVMOTdlEtNJv@?I-2L%@2q=VCUrysWM}fF%iaD0e+pt)O'
-    '8cDVSi$j093_3X&BFLbb<ehj->IwfZ|8hkc56tni&2PBSpf)>hw3C=z-?+kQb#d26(o17askq>W4Pr};0!JE#@sxOF9my2)h<;cb'
-    'qT6pG$%k6+f=FhWam9}cQRXZN5wlU$%U1vcZ{jIriu^h(0M*xQrm~b4xv+A)2*h{|*OUZHRs|f|)GEKa&*g~)W2TtT@sp!Yi~Jp6'
-    'wj$ze7Qh-nn-d7f*<Tva>4;;Fh?D`p1icS86F*iA9ztj-WD$>79%gsB#1FbG{_>5LsYa?X69@8s3xd{bEr<N~$Y>`6YU0#ux0)++'
-    '_%@p1W~Su8mIu&SDyjn!G5Qr|8K|Nb9}JFJojQ+6p^;w+uT6lnyKtZS=3elR)`hl>nFV_s<6^h;+(3*4)YFb;uPh2sE(;xkw=o({'
-    'rYtN4S@zdyB7&z_aWQZ;0%0E*48M`@aATEdR@V13+j;5YhV?niH+U<3IVS)kl|v>n;TU6E(jG84m^*Zt2HF%yZ60921r25wAoevU'
-    'fmk@6FhGsIlMK1CsV8Jm4?>-}sW4nU_xov}%a{Q;0GBl>+%-!r4`9mrOw6!D_zy3Kwa6^~rCkp^A1C1|-Jv*l9M=p(toY6>j|X}F'
-    '&J*W-E$Lo`K*Nd<EoHO-T}2;3saoc$h$~Cga?D2<*&5Hg46wV3^&u}eJhkX|agkeS8;CBK7iTXMl!@!z3#Xf2x*z*nF)B7N^U=Vx'
-    'B1}XSW_z$tJhrx*(Dmrr(Zpe6?bMoEU}Hd$5nq02d;8BUsG-9!=<GO0R|^ib3p+0%`}yu_v~J#U1ypv5yk<wJ>O**eB~TiY`XMSO'
-    'jw!2tgE@FcbNS9HRi#}gs*>CRWVgjZ+WHLslM%L{zLlX8<O*U*kHTO10bKQ!rz((U%!zunm{*;U4v`f=tki_GYSn_(WA2Q8P=Uk7'
-    'YSNM`v$C{T^NR!Hx9ak32Of6EQM^virk&Mt_!gSCwpt|c<Bx7L(PQoVzQ$tp*1$Qn_;wc}g~yzw-duDWuhv`_SQ;@;W)swM@m4Vb'
-    'W8AezVn#N9$eYHZ>k>UAErfG>z6II2{1c-NL1G~)I^m>#6?6%=NdcxVnD#ni3uWui)jx9C4=W~kLY|Oe*bewS|N8*!A|#x($!+mR'
-    '&gaDU{A&eA&TJ~XwQ`Fl%NrdX4IS10ui2`WfEQ~bHe>|0ky9r;QeKb->WHB`kP<Z+-rb-v6%0~3m7?si`($DP(UgVNbXscA-z7T&'
-    'BXqY|qYp+5s?p-tV9KAT`%Lp&5FG+vd$KsO$q>(B+bZ<Ei~zr+3)btP8>-ZV!rzOtPOZt8Tzpn97eQ+wLh9Tl!))xz{-b2}kkE)X'
-    'EJG1G<A2Xjg)~Ie>3IPJPD;I6su@*;N(}z!o7+h>cAl{jEcZ2<pFrdhcbK-&I%8!iASA~9B`vDzLN3vW`c883<BT$M^gS3-#&^WI'
-    'LaPGGG|E;t&g46)d;@BlL&Y*3TS~FomoxyY%V}Pk=!S-=MV^{`_4HbM-h9Yp8TC*Z1}*{l<!U)PYL@jc@=-i0{QK6{pE8y3AC#bp'
-    'l9ydw1bx^a*@@o{E{{lozQxm*zb2_;&9t(7?XIcrpX$(_zxvcvGE?2(4pMG#-_Z%)u7M(X#=t?VqDUmnx$qkPx5p43&eK|G@e;E*'
-    'bjQLK!U%%6Tou#CZjwn|W-T|PT}A8LCPa(L@7n%1m>lfCJ3Ne0NKDBGgit}LYoOSmsl1ef0PEllmj*@Js#r6w08Lh9+bSeom$_*!'
-    '5|r6Y4Dx}JPapC_RA{VAT|+ZpKEEoA@4)`4S6pmCKGSZTTrRNRB@V7-ucDbG4nM^oJlA)h97s`h>~c&iC{2ig!d1#Ms|2EpI4<pg'
-    '5{k+uapUbX&0|$96o+LU(VI+VYjGtVqIV$Uh3`7JiA?nYTAi`>VS+bD+GS(^tdl5+xK6nJ(&b5xU~owi2wxtJwuQfZM9MOwx0S&Y'
-    '0M|tBN1P+_SY#BSCCwPqU4kW7U(8c0F&W4nF1xcA91f)B#zz{gL3*#w7izhnq>*o-vc{mLA5QT^YFI*ri12A+GoT(*4sD|;Di3L;'
-    'ddvAmG-l-X;ZAVo5xfgM2m#Lip2TfW%kJ?d*tAJDuo;B0EcW}mr$d+~fQI<{!iGQe0|xatE}eU4w=svBpHR<fP(6WoFy&FT8NGV8'
-    '(&Q+7Y;%mbwDXyAtMj{#^RRn?x;8cRw3_SKOUhQYa!+q1OWqIlj)JZrOT^1u$Bu;$Y{3nEyc7#(9Oelrup)4yx6w}}2nJRD4O|)s'
-    '%rB{_+nfdK5eNdcBW`Z9BIod+IMwsclUxn(!bp2P0C7SD8_EA1q+IBikyuTHEyw!3xuIJaTvfb8c7EPcg_1Q!C~I+Tu`$dQ^{tD8'
-    'gUR^F@;|pVI(>9nV9L4ct5-EG*Q2vOh7|QvY@fsu-mx4=)2$W&H%Bv*6Pkqo!X)sGUjZ*w?($clu1BKNR!cvm&l_A4!QaMjH<)|8'
-    'n~62K-9(7nUGvuX);0QFvfsj__uhI8O;kdf<L3V*IPRzzDHf|ly5R+Y${!EQG?PpmLmZcy7n{u5$Ua0QuI(2yZsq;qPVdC}peq^0'
-    'z<@pjzs`{sAq=EiGu9Zu+w$ZG0ss(;51f8bw)di87Zb5v+Ng67DfaSH=IO^;AYi6tkt^qUHR;7g(k?Vefu`^xoQN4#U)%-JB;8EM'
-    'fQT`aG&H`LFoR8qO}2be^6`gmM;n?H_TU9O4M)BE6(zNvxy&tDQKK}R@Gy?a8rvU7vhZ$)+ei#!QQJ+GjyN1|T=)K-%FGHQA}M(+'
-    '{CK+xt4R$YYgYPkZ+(JWiO4IwTumqD+v@f?=)w_CvftQMa>TFkgOHe@qOnFRSEJtXUJpu+LXnR*N4v`Q83l2{m1<!7cv4+eKzRpV'
-    '2($w<QJ-5OPeQ6Sbs3`oUsgo-SIo}`aMI5R709Et|3kbwyohKtqkky8-SiNU-g&<Xqi5x&!-HhOoNw8lf3gR}HgICxVvi_#kSC9)'
-    'wB!Ay+V?oB77Gr3qCQPEpF`s{=+%{~77M(Qz%mS?J$rj8RIJhq*k~4KsnvBFZi)F2=<j9bv;N`cK71xsd^U=)`imfOGvOI6yCL9t'
-    'u&`eXa1#S>pvspU*&UREpagCvg(lKkm+jlKin}pFVycXE6L%w(vH&1}baI9hBwpzi>I<c3v>O466<?IPbZQ=$JR~w7xp*k*VFacd'
-    'Ev$B@D+QyksU7=6>7L%@%{_50Sj9%@XzeAAOqip=#fq?ykn4q)2(|F|?HnUV5;G%>lG*m}Au;xPFQ4(+j;)-1SD^9BtFjE^O?z}w'
-    'uU|!m6Hy#z2M>UblgTLeaF%`8f16wkT><Ui+TSp}e70Y3l6@Zywj0Dv=uQd*K9?KRag-yLHji0#P!`p}>fnKbEb?e@em~s>XttyK'
-    ')TceKHQ-~Tnz{k+grpi-x2T;K=yM_^%S`iDEe!1{lj%g!G~tdPIc}F1V7n8}8Nk*~w27SR70RK(##!BZ^@G6-XQEb<XjCmyJeW|2'
-    'XX0>9t|3(uBG74aC&5gMh<}|_L8@RrOvt1qn^KyK5@*eAErDMMa|H4mlpeX~;P@EIw^#%8$Fs3W*5yK!O*hzqcb-^@pHmxbYO?i7'
-    '&%4x!c>e_}-F<nWRhBR%3=2)xzCHs^{<K7x*m|<326#w9!z`yerW1}xe5UXui?A2ej9YGoX%gTbL03dT!(E(sf>%GGS6Z3v%bqA9'
-    '4&dC6(7GuQAaO7{=>r%0nX@Q*tc%Q^bME5x!^o=9e2DXGmRdV?tK*Ze`U*vd^Cc)i6G=%2lu6SA329j44pM323>Q}aW6O}TIN}PJ'
-    '(Y^EKmiAHwt}ZeXj;B$)P;W3qGjf*z6K>R6{s4ufaa%$47e&d32a{7%7`^=alj<NPhZ@hrzhw;a#18X!#z3;X>ldOIo_7_`9PMfV'
-    '<86~9RK11O2Dr2@VfeqJ)icEr(oVh{jrh*<GEoJ|tt|5^L>o6W7ZNCf8jo-ka?*2<v*ArvW?28ls)^>>c9zWz4|pJ^$coH__5~}='
-    'Mj)2(s#paw69f{;*cw2J!qurM{7Qwa!$noN5)<Y#1iWs;q8UC~2obh<a3<t9LyEgExq<yEfT4Mm(C+LE$m6s3$VS9bKkfQ)EW0|@'
-    '!lyspCdGd}*}LySa=mo}lm^U7;%hc6_b*`k*A>PTcp)EoZhP@)Myju?zy}cv6x0d0J+gd~7-ByisLI|O>X~<X^2b7+uyX?^w|Qy#'
-    'cod8xtTucA9uQ#BEVOLX@^ZZJDym^TA&G^UOd-BN3&jFO%zpa1qAQBQ$2$KwYFL7gnc?1|NCtBU)c5g*+y+O?9GPn%0BPvtEY&Zk'
-    'Y906LZ{vwED1*AK5pGUF)e!*f0FPgD(Ecs+F0R<)qqRk)^WcrAhga_e#QaKU7;tDMj0Qi0)yCV!K&A&}V+zYx9w#aTHoOz6Ws^NO'
-    'e}@L5x^ldz@k_mQM9=dhSxYFr*K1pdF&=LR3FTQz=m0rD>HCtJRO%=b97P3M=iYoR9501E+f|zhkdjB-ml5ulYLJmy$;X})JU$+3'
-    'zyNT=s|&ZPb^&RRoPE7Wytzt^5i^-iyOFQO{2n1MjAr68i#lYjQNZ>4=eooL+zpM&E4Jkv6N6AKqDj9<zDA8vb>hEF2H3f)Ehqph'
-    'I$`&19~xp|KthQK>8t|DOAF0Fq&AUnTMuf6Q`n`VsVE(_4L~E!cl}FQDg=W+@HIkucI9Q2%PY>X`q)7P!lf>fPm4&yX5&a%bZKEy'
-    'm}FRrxHg!l1$y9y<eVyWWULXlDoC2j#@XxmXGO+0F>Ss$ukj&~twB;p_?hAab<M?AcX8KE2>Q`}9Mgt9Y23OF3A&X_>oGi<n#;$j'
-    'BEXenz0@hx%7?+1$S)@(_&&O+g8x<~E>GXT>tUe>LAG~6d7{>2=VA?$j2svmjI9LncaGVXPfjK{J9fDKJ}7Z+(7%Sy;<ZL>Z?g;K'
-    '7rYq|cO>Ma^A(!fsLpc`Ov($85(=_aJTcHz>vfvj)8LIb_vkeqBjdiddaQl$Cgs@;xAk@-%pjZ7;VnIFoD7wecc47Pj<RPokEU=w'
-    'k{h%I+G>S4z<AO|;h%k8`JLh<>81ELs8~#u1ku8y@4?1EzR}~D^1Xc-^Z2{`=hMlANbzs{o6#@S2T!_-b^~V`zxQ4kKB^mHF*;r*'
-    '6Y@H<<CsJa#Oq9;Y*T66-+(OWBOb*~$-hGY(K7#g?h&LUPT{hU3VT6*2i0(+uiRoUs&{rWb7?y8c*ao7<8qnl%F@!3zh{8F`$Gg&'
-    'b6*)k5j6>d&y(Wf(Y&q8zyyKBlvy}_Y&I{%!f#$Dgrs}F>QGh*hn2}#WNst6!Q?wz%p0W6njR>>cz6a+No<0vS!G=N!4Y^o+q-*U'
-    'yD$@p!i|$I@`{X;v1fX|k5z*J{TaL8RKb)T!vpi_gd$?mOSdG)%3qc4ix46SfP;eZM#Ii((=+We!%sKq3UCXmEEi`{eY;(`rmdqV'
-    '9;(y1{6niqWj$+zPeg4?MY__EReO|KGj2}I%NObBmiEKx{CB!o=SIv4ZU2KJOMhs^ZQqbs7obl9^|8){XqaNp+(039&^000Sa^h&'
-    '24%u1SGd{X;_&jh|1^|z3t%L-=xP*V!u%w_`$IegUxv>39@ku+aJiCq1DyW6ayl{SLUVR268{cZ7$oh(Yh~pAabC9C3`>B^8i3jw'
-    'cgyaT1*d%;V&x2?QGZSpJyN+@7O?W_)zWXN34Eoez%c<|^4mu<_KPoCRvjokm69iJ4ACJ``8J)wK6{|9dL=2{C6~&fSHc!~4x&mH'
-    '_m^imaD|EzFcow!V^y|CI~T6}1`sCH{ZqL`LG|rvl7UeLtOOY@id@bc${0dnFCBGw(}}p5kA*qB*?g^Av553SNeW~CO`9#pr~P~q'
-    '%2(z1>q&+-X%*JJebW#_MD4<r^+IaE>N8WZk!u)-rsr(5H2#)1>;iC;@*8I^B<*_|q=T2tOtpm+K=Fe3%P2`ymsz;GR59Gb&>srW'
-    'k#lwi!x3Q1M?^Q_<cIisHUzTJY$N3z)A9V)KS%uUyAm9`?zuUXoQ8vEg0n7WrlI?l*AF8zz>enuOH=X*9c}(leKhA-qQ;462_!#*'
-    'Pe?r;M_4Nwfd6-`X_Fb!6PT-;zt-+O=^Jz`-JR1V@B4I>eR+ho00s6eD;9FgSLqH1wV%@F^$gs>b_zxfvulv|;zIweZ5Vbbca$B6'
-    's@#B6JERzQvsUQ5FOrX6>Ta#RVTbm@km0(utG&Ke1hcv4<CvH{mGy&ILfBTA0o8ZZ1yM{x%H^Or5jf6J?=L-8d`Ya2m=(uTGO(Da'
-    '+OM)bRzW@xBd(3xkWyM7Sk5&>&zdr8=7AX+Cb8!iUv`?$Cq*}DTOxb>yY`v7Cd1^lBF*GQTHc<l`m>8cuX*^|dmbpr#7tt6J$t`2'
-    'h)c&z03gs}>eWqo9~BsDzYw8VZ6t&9<r_cb_PL<iu1K~&p<x4ObUO@n)&_pV((HP8j(!4Ww}-b-@l3#jzoJ^zW)Jo46N+raSUzhe'
-    'o4wrTSZg;LJ1h4I{|#Q%(7-J<6D|@$s3p&ODUo<=7_k%O=0@CARS{8;_fY&6rPJsyQsdN=7DTusc*zmfTSW#9-e%EgiE9KQAk5kw'
-    'P#)s%h|B`?%7FRrlADbY5i^sEZ?Mf2zcdq{@_fYD`^h=Lb+Tf><b*ta)$~*?$wYK3e83b!e%;JNFx@0zqOzKQZvWwq$BWy6$9API'
-    'VZFw%dKnNS5G{^7$afAKLlLTtPwQCM61v<iaU7i84HGLfXsmQlak5RJ43|%i0sgQ!s?GS>oB-kd;m}c>Izd7vAu#xnYZ<?hz~f&_'
-    'MO+7}p@|VlWy(`;rl}eCv@HpK9@mUp=M^5uaE0Z4`=_CWa2@hJV<v*B=N%VWl=bFii>TO{a)*YzAsX^Qw(@XZj})i?G07nV$&I;u'
-    '%-}gIAIQPL7P;M2&tpL#^K}aqG%oNFJ061=`7vO4x-ZAbJcX|RkE@67);I>}p(7-Ot61m>5`pjRH#8yI+EnmtUM@g1|3oI-8o7kQ'
-    'XFxJ3X{~ep;*5O>;?GCGNf3Ik+hbD|lDo}<_L0>GCo1cOkABa4L!<<fmJ!BQ?Hf-8V!dr8IOEP$F}zZBcRVol^D#-;-~Eq0?l>eU'
-    'DiRZy@DdfK8_H;A2RBmyBu5ZmFRm|Kh^9CX2Dc?c6B)~b(4p0LX-x-@DseT}jD`^fcOOR9jVk-wZE`NTC<l2ZQJWS7TvShg%Z(*E'
-    'r{T;Db4-Z)Wjw`1c%U1gbN9^OAQQkl>?z!~Skzxz2-410{ur4^P<f)v|DZ}t_132kScw^ni-t%9k9XMrWAC*RoMY0gP2|l7wl?CI'
-    'fX=R%qA=dXXCFt;2%Z3h9<+nW(5GWU%O+DyU5xND_xM+(3p4ggSuW|atHu^~y)H0&E|IuYsXqh3h}*P;fn&8WyoXi?V)la^6zOKu'
-    '0vPp6HamL%z_>17CZsM5cApJR_U{*36Rh0h1qlg3`kuxmj1&4b_-W|F?OQDMg~ISMnec^>kZuYed)n)eYCT;B;t?v6o&>CS{dIJm'
-    'h+srIc=rKUx*PB&ReQB1P*m=|g>X^-8n@c_m4^3iHpF~BR2j1EI74nv+CT=J`mNSK0i?*esv~zHAWK1x+Z%Yz5%)Oas!b@;O^G+P'
-    'Scz$&p&^ff`xXeMo?%gXzQkm3#=HuMGK?FzmL!C?%B#M|2k{G&_vC)4OZVM28#w-UaR0hi;XXd01qr7u-w6jPmXxv^G669<bmU^g'
-    'k+MH?ay-OD9|W;<mF$7y>9cdq_xA7mS@3B-o8AmW1LfQ1--jU<l8po8B(RMIo!<!Fb{Lh&1{Sgq+Uh1dOGN;4W@+k{BojfHpr&UA'
-    'oO%t3YNigNl<aCMd9FH7xz7`w_R8vdsng;ID{aN*OoF$jqkTB3IEb2X4@4`kt`e3B+FVzcN>}%nDEQnRap1LS{?U~c4DpUHhY0S6'
-    'A25$sj&A}-vlo!^Aj7uuHfJo4AF9&@aQcBJGxwBs1gSWVx_uERU~L*5S%AWc0x{~y*^HAe`tvS8B{lhL!;4_w)`h|Gd}2C3lNnXv'
-    'D%j)-sc+g0Yqn=4?L9(NP}4E9ad&rw1)lI%AV*+j7sEtnt4A5pN*{C(Jf&<7xN1};$2>_POQ;>Il&(22NkLQ`Bou-_`OI(4!JWTL'
-    'RXZircVC}Jyq>2M4z=*F(Jj?T{Zv>@X{h!2aAq<jyp7FRb2c9oI^0V46t%WfhFk;cd#qtsl+541VDLDia;TeZg(OgpD#k_6MMBC9'
-    'VKMoyj--blBNw>I`O+zniuZIe{-amNawhrOslk5blTTIXyeg)+>r|=?Qr<-t!EHSMqlhJI4%Nkm3hZ_Y-<|;Im_2<>Q?cf3YCTp}'
-    'xD9UFPR6GR*P6ZhzS25DiP4&TSD<oQpT!6Gs>7Ce$--6qbV_n?RF?+>$8I2x5+}Wy!@D3%z@X%J!!nS-qms$q)YOrjaNG@3F2JeI'
-    'B11G89c#!QRdEil3SS2Dcnx1iDNx4pwR7xdP$NK)7b!FPocY>_k@q|ua8R;6)J3Qk0h+YL_iRENH_!Lu9RP3h3_ksx^LPNmXlY!{'
-    '7y`-skrRe=0^nqUEM%ZKm{T+YFg+{ama`H$UfOu|Wo}{~Q`BSA6bB`&x3baJSvimiBd(B5ZRC?ntIf;FDi^~|FS~vN;b7}SAjEQE'
-    'NTqu30xy1@Wo%8r|4vgb{Yrd0;iN5E6jIh5Rqv4W^h#gT-7@MKFZ93v`_3A;JN=uCYZaY$MbH~=2QSWKOa(W-8el4Rrqrw}0UqvW'
-    'P{g<?Bt(*K@H)3PwgsJ2FAd%whMYD`#D{0sxpx!Y>0e+C5|+DNKFUJcasKKjYAptG%7uRTSR<4>lHQWJAhTvl%mRf9J|F2jA1VCT'
-    'gN{3cA?R97Pqm#W3xbIEg_2nC;2x1T=Vnp5tTwP{Ju9N9BufCnfhrWLxnbVa>Nbg9{u4TMXk;+<XO)1>SDrjnN^zdI7K@#L(GW}r'
-    '1$=l=ni>jyarNmc<82Z4`)X3yy%w^5i0Y*JfayxJ_Qa-04?vh6Fk8s&`+ej56KkW=49@=^@F07CsUMw7*jhgv%4+P~bl*CSz{!U>'
-    '0tv<kS^Y)vpjZ06U*eTPN8;lIA4NNo?DdCQvS8?5w3-@;=+Ev%Ll7Ej!x$LO$sz?n@I4~$|0`L`SQ_;kZ5CSY<Kxa0^i9u|s|~Nw'
-    '1~5HbpuddQ^Ls>0M2!hDjcBkR`HCnm|M4_Zd35d!3Jl}iy}c@|KWWRIr=Ay^i6q}#uB|s`G+6{D7!;GO>PnRIcm8C2<lYzvT>lJ%'
-    'g-Qxx`=^<B{^573Eqcl#pWtT(pe$O5MQlBxkJGtydEiQN5yXoyI~4#ukHZgC6_hqaouEeiEDV^SV}&gd_|Kg2iBR}rqVapm%xvks'
-    '+_d?6R;8{Ne?lt&9&8h|bep_%wskas-S03-<Dd#?cRAcX=fQi)-~%&vdi_wzuc=b0-Cn15PCxDt`9i|kR}P(Ix=cz`W-phCNH*|C'
-    '$~;?wMTXi1Wr%iOGm&&`tjV30f-9zi!?Rg$!A5>w8HU%ynm-43nYiihePYn9HOx^R;5HPrpPdt^;t*iC0Of7gK}Chl1FPoEOA`_^'
-    'm17c>k;23<nRV#)K<e9zZ=+#20%d|kP6k?-Sme<)C;_s546EzYujIh88D_MVwUz6H?>UIcHHbN9-H*(*c5_<;4{9T#v6(WzF3$t;'
-    'EYj9-3GTeJBGZiFNKfZ5l*&M>sm0<WfGpwL!Q2|l$&f=h<<)TL9cRRh%(r#<`*CAPYAhKG_Du3T9W0QY!RxRsj@S+GJ=_sC>VdpN'
-    'ME!|1EI0i7DC!}j!F=O0{r#|e;TmN9x9#V+$?D?@8kBrC7+}JyX^5r$l(6F_olq+fQsDS`-zif_4dt3f)<beuhGeLPfZo&KLAPMw'
-    'M=(g;79BJhMQwx#5*JRT^S8QQv+p)GzL&Q~$>C5IDd)a9lO|(VGa#SQD6ufB>rh;QXVk#)HCD>Bs=K#9oL`T(odYss>huj7K4c1I'
-    'y*S~@u!&`zXR-(oQ+u7y{IB+?57IlVH^Qpk*l7x1?*jwq2@A{)T~eLshb|zTAx>`{)%2h~vcMAj&+PCLt~!4zq7UDMO3ZwxhfGB@'
-    'uWYsiL7L8yuzEOYXQt?ICri|!tliMAM+#h@$cAQ#foiQnkY?e-cVsf$aJ>5{r4R(9-Fko?JK&q6ghJ{5f+M(2<vkq0iL(e8$KZw('
-    '+d%060x0%>f<piGCLK^r?LNFFyU{k&0k7}RgHx^U4*(d^kWnD*SbySY0(izxtv95wcJ)ipKUj<$3$nTvw%y7=hV%U*$>QefYLGM^'
-    'T~Umh53Lk870J46*~Ox!KPnxp`iD#S33?+Kd|fdDS8d4&TD4gepnv>~(u@UL>;eZG!iMVaUqBy@YFr+BNO<I7ZmokXvvew4`hH5G'
-    '`oZzpURSOpTv_ICs1AbgE`Wf1DO@q?h+k-gy5v-O_BP%pQCb^qb^$_b+afLiAy%tz@i9@W&!~hx(-SSF%@*d|Gvgc~y>a3HhMq)E'
-    '-18&ss>uppRbGFzP^<W{&wIK_2*T;BI?3o7odv~EUP_#eg{Kc>Mpiu=4+^?@;m+KYjDRFo{za}^k{a<U9fkam3lZo%1v(+(w_NXp'
-    '?{(sHuPZH_hRsv+fNFL*FW9~I9}$tucVNTGvgamlc2R7|Y{ol52_NKx2%v*FVMH;5OYhA?6*bUhj~*-gkG^4-A@b~K8aja1j&rg`'
-    'm#+0wCifK|as_}Wj@L>Q>YyGPAK9M43FD((nusW0IT*+ly}1$@8pI+c%49aac^b+PHy0vf4s;zYuri`)+HO7=O($SHgGK3dRS!R_'
-    '%tVlLnUq<~?=(hz;QUB1uYz-PLxKWg2M7b(%hVJ7$NV8KhCqc;KFuEdcZcHS^%5v6TF~?Mu6IMhHgd9(KjXk=NecW=DOiM3<tQ5o'
-    'w@B<(`RDmcQ(~Lc&twS%Wznhn@XT#+xB|?X{cSx0QGj>LX6^#%xSC?oJM;`w-lm-8DNY)2jd*QOv;_C3oxj2VQYx$4u9HyCMt*02'
-    '>TbVw^KT>+txMSW?gE38;peu{7aJ_#Q%Yp$rngee1j#KQm|po#ODOzV7`HwTx>NJ;z5hg_zSvdevUyE20npPlTB&@&hk^WNw;Qe5'
-    '9?rlvL%>R=UeauPL_M2r!3r`F6|@5&=Gu>tPE$PPeJ=-ClQm6vYTe<!0exa-Ou%Xn?eCH==^DbO!7Cy!Ph0f^iQF&cYdj8!hEPe;'
-    'lY*1z!QTsLiCu4Z@GGL+`=d>RpRm)aX`JLg+H#}d@`Dq(U|J-fo5Lme&^`s)t=@V`o_maG&Zq|AJW@T;h~R>*pEQJ&!{#3HRzo#v'
-    'Q85b|&tv;Rj`J#XLXktDIwu`Fvu(>LYz|eSD(*r9X>q{0Qmny<`$-B&K!owrcmk&`P`DTd()hw;9KPkXSn}lU@+72T*+c9X!p!D='
-    '$K*OP!Tq}sEX&>);@WJW3uLVyn^jj0GUq(q>++wMq7wGo1gSc5Nk6TpVG<9)^HcKJ@j)q`BCx3XqFFHGj>TThkZd0*!EYiPI?K+n'
-    '^rE;EHs}@#vcp7^SOvg(YD93MwOC3jSB;(x*NRlv{hZ{5&_bsiBgNkFK8i=E-gf+Z(K$POGN<eHgH=$yFkJ|zaN5k_MRt%46gO4S'
-    '<F<N#^;cT~IKdf@zcFK;G~a~25u#lX81ig1ux>5XS;%%&fAZA4J}r6bGEb6JF8OBL<11D=ql-*c0LTwkH(ZLaU%+KkthH!!Lp`96'
-    '#in#0g;9i?%;TtAR9#r0I{8rj)(5EMizbJN)7~u~uMZ^-L2i?IVB3E|jp1F;)aS#nvGCry<vf3Rch`0)faSg+lp^$s4mD!59s<0#'
-    '@|e)#yWSAG#hJm;EX4u*aP>svlwdad9&#wZoPW;99cjSie{SuwaOJ_XgZw`6ze^wDH(y^9itJ)CtrOIjX9L{yN2H2kV%ip^uyh22'
-    'vu;BwHd$IZ-rBx^yj=t{?jXCwe-??jLwBgB*b%db9Y@}*SBj7EkRQDLR@!#mD-6sY@7^iVIW;@dl8?vS3FM@%O??6{27M%m@@L{q'
-    'bJ|-yyxxY5>y{ETUoKIG34YGX_w7}E=tAk&XI<`T(DJ=vEX8SbX@r<6q4+Dw+%H)v9w+lj-{MzzKZ4fu|J%>^wo;3@KKBlmYN=!n'
-    'R^G$2EPlIA2wlQU!5)NYp&hm;-pM}VJ$pj^nzg5fYnWxSxD*%zgZ~iHfX*{}-7U&o46emBoDj$b@*7`qi9q%WV3*+6qalokfCVdX'
-    '#+;==oWs6^e)Nv2atQuTi#@>N%pL%GJL<PtLx$5_vX+;X#+5Kz;dCVHX4=;*71k^mLXZ6@MuH~Axo2K@u+98{e@h}w6PA1Z{A>Qc'
-    '`JevS0ax!p1P9{~B|h?cLL`=GZ@)OUaL<(V^|Xfnx_>uUv<%F0#rBCV`93{2r-o&h>3i8GUjqH;I+>(+U3_5R{^}+60Na*X`#OfQ'
-    '?<l<FAZ0uS9XPEt>=|&|Q}~MxI3z@Y228_}eSbC>I{fnsfzaK@q<sk}EO%#7q)l&+O+_rG0cFqN*eroM4D?lU(e9jJc&T^a1OWyT'
-    '$~vt^{@-J!e3g<f(3#ZRhO3yj%*>nZHBa|<G$-e*5AtIQ`#+#w$mxl96E<3p@{e<TmNb1sw_HZenAoH%T0{RtOM0t>xD-3Ms26qF'
-    ')qD=~o2rYW7^%FwH(Aw`GMUFqMAIQ78>4ITjp=^q?Y7-DZ!vd<lHt1-7}S7yE3EnT(NlWg0;<Qw)r`|ejP{bFpL`+gl?;{`Q`<is'
-    '73)<5iwYB806>2UHeW4twMP2!x7EP{`i*Gb=VtdncHYhU(S%x4vA)gWO9cJ>ev_@q^s$@HuelOqzx^%2oc|<7ftbi&#?l#L`H3*1'
-    'AmSV3(ov@c+bG@TE8J$gKTUdKMIyL7A!Z{&w;xBRH9YsAdm7<{z_--GVD+Hh7+GvUj!U<KVqhhEImTMKX8F8DpwD<*-_>Y3A!<%b'
-    'pW?3UV(64!EP%Yls1FjvudIFch8XVZgLtr0%q~rTvP4kPv)fdAz(dq3OHLuYPmip({U$-D4y|(d{UbKzbc(jT+2Q&jO%3(}l`u|f'
-    'f_-c-`b&Fnnwxo~`jTetvI)s6Onu|bxIp?N>o~S^5`aL3%Mf`Y<r^RZ15xwuRk2j&FDkt+sU7YO`H99o6H7Exc-f}-)Y-aefpr|{'
-    '8g22E+sOnDBx(vL^x6EqS0lnd@oFEU-*S6HvL1~yaRaL3_V?Mh8JYev0cy3j-6a2rRBBFLEA8jAzDwrYDz!x9gH@nx5aB9o@)D}s'
-    'RX^!ov~^^bi)f?21<h4Dkwth)9OvVs=jH&UupwJ59L&VYjM<66)!!>Af%KTD9;V1{EO0)x!;D-Q1kT>!s1W)P=n@Nz?`iU@pYozO'
-    'VpN_br9K_$!Pp?$9&_+l_B;n@rJ(S-%-obrSw{1Fwz_!ujwm(4Rpi9rDwUlz{~cy0-v`_X0il0rImnuoBj0lCNeTFXt%s^&#i|HB'
-    '!@6v7N+G|~#1riQr0u<b28$fFD+Lv%dke<?R&I+eds`3<H>!@_W%#i7J1IjkRb03f5w%O*!G%0yD9lR$>Y+7;Y7Us~<NL@TZ9;Bd'
-    'Y9*16x?#^=Lr@UAO3dE;{(pJK+AT<JbZe=QVio?1)uS6Y_v%FKD@lq0#lik1hBVrkjr#Vk|7%d@8m3yeY0~M6rj|{e<DPY!kVJ`E'
-    'IycP3Etdxbm+u-?f2(yOF@->8p;i#>=rQMMb;z_+*MT8HU{V_A)Qi~18YC1+>}OW6c3x+>6+7_YpazZ-K$NxsJjxeLZ~`&$zxE{!'
-    'A^Ie=5~$Rt<s7tV(J!Pjuh8K>O6G;P6l5Yc<n3HnCIZoeTT@TcfVV(iWi0OsTdMPZyk}BPR~DtEl&mL_Rg=9OiF*14c5+xZuv`n-'
-    'cdwgFEYPX$xM?e`yJaEpflryM_&R38Imep~7lt9@_T0#Uue42e*QXAK@@GY#?(o{pED@(G&w<lXonJ?7xR;)=1d_catqe^_1V7u7'
-    'ob8zzlT0#^@FlhDHC&du84=FEp9WOI+_)*S>3%Unf7~3%0%yU<fBj9PZm}O@%<e>xJ2xEL_^JX!pN|<0|C!gh{HMijCoCr-$W@kc'
-    'B+Tt<XX^vmPCnK#A9B#!MOv!CBLh}u=1NM@;*wmTHfBjg&py@arKmVd-jKxI6)gk;n7b44qwwGwMB8ZkwaHlnQ>bV5PST0NmdLIS'
-    '2JmUE?0V{l1k{**-iJG2gsj~g@+y2+0PvLpYAlHD);P94gSDuV(hIYC8IxhGI)%1Qe{mjP)4mHGC7U)F$nxy>)39taxgoD&DXz$q'
-    'Pb;76%2-ufniA5KYZX2rR&U|X_aRC&SR#fF-+k}c(rH0e;5W0}cPIref*yb}$9yP81_jHWq4A7&tOg@A4}66o>2B?BcyD44JgQNY'
-    '+#<@RF=sHtBm!&&8y0b}Qj4LNY?k*`-?Pp$8g39{S$-{i{mp~h6A0lRYq1HkvZ-gaDA;M^GVuHGuu<($c*&}I3hok&01*7;tq6mp'
-    'EOVB<fC<(kNj-2i*QtnpJPy#dtSC2{a9TqTNk}L1Ijd0I!ys341)T<e;Cx(~XO9z#f+VbYL=5MNCmtHG=fgM8?pU{YfsBAc04QF1'
-    'paQNJvA<12N*iknmAAVOrd7|isR@p`vv)c$Grq7%?BLkHPM@xq-I~zd4ZHjy0_dB$q_>#Crf*BK^DQj^AV7bQHHLYNN+vc_f)w!d'
-    'CioL*WE~eU+5%7LAH0a2;*sz|Y1DshF{sqDneAZI9CX?=nEwXQe>yHBD2Qp0Ghb*<dHPXF+=8TQMXK*VMJM7N%}4jzGYF-y@~{WQ'
-    'z|wEQgEZLr;g`Ta`)h;UG&9mIa`r*wI$-V4&zq5`TZpV5lnAoAMn(JMTiyO6${`%o3leyFVmpu1EAJd$4tG(a<OQ>@0?#B0%&tCE'
-    'UErk2-Jt|*$f}k8l-W(kD4eyQnV|-0s(oDmBz2UIi?%V6Au)ROf!?F4Pu7?6qfyDvslVqiDUF}(Q>u|;Z6h6{7e<LIalS<H1xjH0'
-    'l)<%Sx8C%<kOc1WJ&qMGty68S6O!>jTh#$-XLg}5!IIiDP>)6pD6fruQPWy?R2>lvnK<3!;d)o_z?;`A3defn5W0?QT!^Eg#3o*?'
-    'h*7bB2!FXn#e^51^xzfCr}EbgIo*+qT`#AWEmm<h_d1idl0n>1VvQ(^8{?qyLaZL53e)-wl_#fGC0e=>L3aot4lP7u@C>Z<ZR^p{'
-    'F-!YS9+LWQIvt=K3EZiLn5F^0XWpLf54M0rP^dU;#DnwZaaM7v+z_M_sf8#y10Q9Kze!|yoNv*NNVWti-^eOml#L|=r1n=WFlPN}'
-    'c;rwi^RSpkx+_!Ohd;<*Yhu_-P#bVU77h+<jeWUF4n;`LI3&YlSut?>Q2dPT#Bb=B*!*{29i!*_hm=(i>UILY)3m(Y=n*lw8-LJW'
-    '@EP8kQKnNMBXo`OJkan>WAzT?kQf}r2N6H%CxiwA5khi$S)r(Uq7m@#WtEYf9^dFj78!-=nw6uw!Yl619#A@CPUb#q00d(*FkhXb'
-    'N3dAvhvhl6%^QdFe>M*cpi_h9Jr>BGI&R&06Py?HUbm@X4(SHRN6At!XK@m0+k_8;(Uifw$uZ|Ew%k_i`_Q~07o3D+C4v={T)W(I'
-    '-TFS++nEkJ!dzrI%_<ynq1Q!^nOdJuVb~6Nm5u2xE)gLHdtm||EaGfJbkPm*t@*lG4`a%rN+RPyk4oe9<5Kky2}ka~E;!KxC>$K='
-    'j!48gUC6<5#6NCF4gM`3;Zl#(BuL)dUb6{@SnpXEqYXwJI0qs_lcP$2=%hfln%P4SU=no%QTpM`EivFGgHiYAD?70xS#(q%Jv%!0'
-    'xVg;%7Ot_bq5P4IDq-12K@rql$TJ7Y{jctn5+N$^<@%vs^!rn9U<fmh+=8BhXI?`YmalNkId&f<Yy`=dPBUW|asE*Bz5LH`sN3kJ'
-    'cX7E5?x$NfHxufSw>kb$^v}I8w>n<(Y+X#khf$dx<`D+(=yeAg|Jg_EOkf4nXuC{#3{+aVY4m#UY0rH*aXkE)Bxpo?jPCni=p@3?'
-    'Y=Z1g%Gh5#FLMe`f9a*b`9dG&2MTf6lwdXS(P4`1sT+Gf^v2k4tGFL2Fwsu;+N<fAR=ku05>wy~Z~ugtt^Q<Bz9I)MLGl!buRJqh'
-    ';Fg#9d4$4gKv<8Bw#!H;S-q`JqTV}>8Hv)4^nSpLa02aqKmx7FQh`Ilkl2aQ9QD~t`!oQGL7B4RCM)7)FCwiu-F(~3Wk5>K?v#?i'
-    'PhG3`5Pq>9lz-Q!R$|2UA-8Osr@y(^0gld*bGa1e)-#GTO=sC_FxYWrb!CrdgTxAfId36?$wkqB*nNChJRIc_$P8*!edLw?NB#m_'
-    'IOj9vccR(-q4#lD@gFhW*N_e44jL1z>4U>}#_0epu=tbIme!p><0%H{W3zh=3_JO-NYLtM|Kg^hL+kZ5A(O!9!&3)s{z}mWCj0w*'
-    'X*6EJB1##K_3BZ(qJMV*t_?ies?qcaVQCN4grm!KxpP0Mz~9Ja=RnHwWp83l%^&>epGNRVKl&EGhQ5T%;W9#h@Td@Irmx4xYg4cb'
-    'o3<)AgQVV-NerpM1ITi4BkcP13}xrm)vHFXmfh!!0*qto`#oH7kmrjI(48{SeW9@&9NUYf+rRf{@8+BvKvjXYl)7m9E}1qz^DB`%'
-    '<$awn^^-bvNx$kieD3hj1b$FJUnhUK0iLk}I0?T2FMhFDB5nsH3g98?Q{`u|Rw=1Hlgqz`f6<|Hg<Caj=VkI|ccbunAPjQzj4s~J'
-    'TK_Ff$BsiUD>o@#8KUw>+cJv_YsM;tz1nPIZ)`M}`F=)G+i*p7#5L&0Mne$APjX9$2!dTdJMCxN7c?@^Ry;3Pv9r~Ag1*gV8*Y4j'
-    'x!(qmMI-N`y%WS)G8G@xGpy-Z;7{r{iQ`fqy}sm1z2gMy^4j+GI>IN}clTxp?BNc)N77w#@z2lK+U(O}_A*75Zpq80tV`id2wW{}'
-    ';nT{5_HMwb=|3sNQ_-ZvW0^kh`lM6Mv%I8zm=M3oJ)(*NxN+9tSb9xnGh!kbSf5TybGnlsQ$VCrm+$KjSE{+OBM9@EmjqrMUx}>+'
-    '-8c=@sZ{F%0eSJHn_lX-0w)wWnIOkYYo5(~+?dWQ$Xa<XC*s?WtS;g%9<&z!c2y&Li&dV9T=FnuM#6u*&;7Z~pHT_YRe#G=l3BWJ'
-    'QZYFAHODnG1cud&BE}tij6O|dB?HGUYs}>MFe15G4CSPj4}nDKlN1^672=LN@o@;5HM?gD05x|XM*f7`CzG)-E>Ap|&MzLZ8-fli'
-    'K`y-TgLip(HQlv7meBuimanXZlcp{K+hUsTOqJA_w;<;SRGZ}*TTR3N=rGV9TR2^ds<+61jUk#A%GJ8dg5KVR3J><2f1x2>%hM8J'
-    'K2z$a^u8<D5CVCAlCfq-kIergmml>I0M(nQU-$MzFzMymW=c8pPB|2EaDbE87Xh>R5Ry@toauWkT9d`49kxd-mR<&gkO^Gtj}R!Q'
-    'FEK|U3xFlqoSEjcGO8>^;;YqZqr-#PVo9*%gC3a?C51Rm-aCVe;shaTv8`=%RHysx2B%2>c_}FubRjAA+4HuNIzw<N<#n~=rD|Tt'
-    '&p1X;iUji#jBUr%Dmq`J<X%~VwDYxhV_m3PX75=nl8NuYjWX5QH>N;+36@+DxQ&7y^ID|tP|ECKnIb)(**9cac`EpQvpm}wvg5?~'
-    'G^O_Da@}gO8Iz2C?{Q}02C3COVAmlm+6cdN8I2sw_*xc}K{ZBc)DYlCi6Bm??QPvsOT(=@VX0|r1cF}>Up-eboNAe#G0%%<tWzwW'
-    'W6dU-2(`PO)1rC;0~N~j?N&HG{Wmx1qZ_)-?iuD7ST!Lm!X0#GVw-eK{GA0%8x(K|adzWMWhLlWKq&oWQw|<?hgAa(flcdKT>UNN'
-    '{j=FI9~I+j7;EBBXCN}KKOSqH(V$ZjG-c=n4g&5I9GS3~?!3d_$qd<`<?_Nw#OOgE6UXHx?7j|Rt-l;Czd|DAP+pu<0kPvfKltQ?'
-    'YwK-Z$iA4a86@P5{h~4X@#G)l=cf#8`_oo<S=C|kg$*Eu^>W`T>RpC>0M$zsDDo$ajL9KV;$e)%>1Fqn1LCRKqPtS>`n{sn`3PhX'
-    'mQCme6?r{%<}O?y%+v?Fmg$=aQr&iNZQ^IV^rdr{nYEAxJBJlh&=syagaFqR$ws<6<f<I(9JVFA2v+e=x$(LXCyqPMZY^S0SDMlN'
-    ')xf6n$=yYpus=i)X~h~<{1C5%wp{}2?|SO51~=nD-K^Njlakp#bJrirmz2#Idb-9gNq&`Xx}jd(z5?6LrG(6*>!@D$bD@-0F?f%<'
-    '!+~4!ZvIeAH%!b{@;~>!%KOF=z2~T4{AL)iQ|@z%;G+buZ=+Va^kZ?-s?~8PxxaS!?Rah{dvpI<gvNjif%;;&4j`QlTvgK>2T8UM'
-    'Mxnlxx(xdoo{+kF{MiSl9ltA|JOJ_N-ocb?lsI-MuM$@+vGN-jP01CY?!dUaTL8B007-GbYvbG@v8?w7e1YSlD5DUw#V+g_Yt|5{'
-    '(hTyL)S$|)N^W{=pu*lVI=$OgQFs0|EGWqpaHP&LhdgM#1n$Q_vR)4GPog05BIh?^Cl9HcQu6PyX^EGvd0|USKQGugpaW7f@r3Uc'
-    '?$%(6x9G+8F*8$8E5vaR1<>#f3G^n|0W?nfq<ea1X|9(vSl_wsSFBfQe_)cV5pJG_(V;7RUS?Eqc2L#9Faa!blrV7(Q_}}QE3cN+'
-    'gdHw|2)RB>UxK9sq%z~0bG>*EJ5jNB!yz}_c3_&6a6FD{D4P(c;50agU;tT7S`z9^oM)Fps(3-oL;6mu8?kTkyQH!;8|ZG?d}1Cy'
-    '*&_rjdHQ6&aF2v=S<6@SZ8+;MJq~C>AHD1n)opmIyR`040!+!g^HVx;s&GV(O86#EI^u&5=j7dZ>+2aET@E!vDiCv;LXM)EuKq2#'
-    'Ilf`1!FD{%uYv$QRE)Z&M`?K8_4vCeL2$8~DEgm8!Gkl~-d@BXn<0cg`Y*Jw!E&+Mg^1Q3fTUNV;43~s_|2d*y{9B!{sK$Ic7t8b'
-    'ErEKcWG{%fFmmH;6OJlxe8^VhMwt|kwD3)H)O-G`PLI=b4firw*@|fy2@x8;1A&Bdx9aa8C|~FS-s)IGou*x+izxC>LRZwsR6M1='
-    '^RqN5+j}|T6Any!0P{>~lTFiH(r1Y9AM<C(*(D2PXP~(usR*=^+qM*}*H%qu48FZN1Seri(nVDC8ZIwHf$uYmT*KP%WZFN(2SoDP'
-    ';;``l0bA2-EY^kzd7kR<^4yt~&x)-y9(&Zr3-vEW+}h%c5ZYgJ<Es*eR_<n7WQi-9TL((jlOx!6NtBVQ#k_F6ZZ;1f>AaJaIEoMo'
-    'Br{?Ht&8m3DxEwk_t2Kq;ADR;tvqEn8{*aG`qm#wwp{&=$|o%e?PSlP8>yz~J2GoU>-uUAfJbUKk%zIfgHFR^J9ld*aER6poV<j!'
-    '81gH=<cdVRz_@n#<F5uEssnNV@z5@85N@r?AX64JouwW}pvs|4%*ppou?*k{OW9dAo}M%c(r|q9e4XEt<d8@6=?EnV+)?%AP|Z7u'
-    '0l>O9XSjmJc3Hk2ZZUH$)ujeo@O~L5KA+|lv>7Ioa`EHzWEQd}?PkBpcqJ;}2ikhvxDfHzS>uT^6UFxuPaEFh)vMGhl_C&LngPoy'
-    'S&J~2e<HmHpa)jdpBaO#efxfj7$8O&5a;EQH1UHRguZ2o{AH#N1IhBaEf&^g7N;EFth(g~NE%y};D5XnX)-IF;F`tw6n*tN_&&?L'
-    'SOFsSVi{>FT$>j}A-g5g#z|mJ?sv(z_(KXMH>9SX?|YQMNjAGa3?7s<cX1XD%!m<0B)nRmcX7&F;sZa-_YaSTFhMMt*i%v#M|_Ae'
-    'Av@+CWxTA8h{U-+a@YfPo1hO+`SS`MMlAxLPC3>tnPIj1+GoAf^H<VsWb*56slz53VVmp`&Wg?Fg{>5$h|3R2ZJ4v`mcy0~<IY(&'
-    '?U>mzC|3$*z9OLqU@${V@*_c0o(j8Qb#AV`fShD^rc1CjyBTiKM#nIlS2ERo1~Xv7HJ6%+=B#<&Md{X&sjJ=5lAXUd@_juCQW_OB'
-    'a4nZNS<vtPqQVbzf2|!DON<IQ7F+>bO*AL?R8YCVUI<%ZNQ*g)Lt6vH?DM_+M+u;qN3<K<gkEq>$Og*ftsicv4Z_AI#qI?!Mc=gd'
-    '_=s8)7`jE)&`(9yeN6dOuw~nmD1Z2NcrXlFAn6nFT(5ED)Ym!)1}yg5kR;~ZOC8k4feN1CxbkK$2ROd}=_ag`O0Q4--c37|3g8VX'
-    'n32v$?z9RxYtz`pqa@ar4GdFz!HUnD>vw+Fwi)&+a;C?2R#Ox}ozdO@GQ+G^L|r>MsAjNozsGbAu0w)#nUa;i%&1q7WV5sihap58'
-    '=lHwZt2p^gVacaFos1w?7O<@HP_-F?6B*@eOz2~{q*X&vRUn;-ss?4w1%lMQ?!bqRin7^U6v=Mpv`fFYm1;68a*Q4G6oqn+`LC~C'
-    'ETaJazDD1OwjNE0NfM&Qf2c;Q(^<nL=^!0p$HNiUgn~lucf9rsif?<DS;kc<B9Iq>1}wBwx()L&4lS?YvZav5cQ&?GyRZh7N+lEL'
-    '`;-qr-m3Na=AbpNRwBKE_y_E(UhnqP-t>H!ql6cz?kGpXo^f_1l*@rG7wK>l-N6FfY1v237Qv5-Iu{#|Ew1VaGi+YIn&N+yqPb=3'
-    '86}=3#P2lxdJ9lJ3HPNDm!AVwOB-gzjPT{mA)82d--w*9m^wxyVGxq70tF8cX2bhe9`_Qzh9g~pOcgUh>4|8TdpAg=Tr7x8PbD0F'
-    'hF61<WId4oi7Ii2NFbq#LIlifO9<)*TN<8pRg{j2*=S!i=jET%RrhTqFx8sXp;TGee~CZy&#-NB9ptoIIkY_f`ciXBob{fu-2fas'
-    'o`a)#48&}l0!z9vIe(*O#RDT68(@iTWD6%EzAQR8t^`5otmt*-V<~$%3r2kD+h@u+t(C<1+1Bqo)!kh~rRQP8R<1>ZdYK@F>5(R1'
-    'QB1Q0ssk-ZMh%bK*GJ}QhFTY3C;!JEMR6*P-W0=D!5?XGROPSWk*DZGti*dfFCj%%MVVBTD}E^$1Z9s@q&FUJJ(|75?P@t6-5hda'
-    '2a4Vbbj4o+WCHbnaiD)D^fj%UHjh9YwEZPrp|W$?4$X|w(ew)iD~HwhNFqSv$L6W^nM`KUL>YRvIJVpHPfoSey$a5uh0RNqktmkQ'
-    'QvTV+?fGU?dG0Z}S>$bH@VIpanZ?@ojRc~-7f~*5g3!#P*G`I$yu8-Rdh=E8TZ+4`IpNrJ@1xc1ktX8_t7bj5e4U=SjL@{&Zm^_W'
-    '#6-R#=#eWqAPuDMS;1u>Ed{nI+66w|R3dh()~Pbv$Ux;Z)GRIN=_>kaRf5c;(m-z-V;5F{l1Jdio>qsLC#;B}t~guxIW3DbtuhU?'
-    'T+jR3S(UdT!rM!VLgBH~9$vKdX^3lz@&OC>m<wQniQ9fG{LJnM;m7{~vTfcpdu`F*k?HmKIS8^U|4Xv?5D(ft^}nOd7^P0~xQ0SW'
-    '>uxa`KS`heFrEBe+&Cch!B(wSi`bcA08q0-RjC6p`TuM)eiU=2%dTDo{s?lXFK?hjl1sF|sp}hiK`A)f^aBl+?il>sJ8`KwyxHJE'
-    'Vx!T>V)Y!em{NWlB)nfQ4C^&dbjGD&FEBJa*XYH$WQXH(1u<%*vDO&Wr{6{Pv0wbk8Bwzbn)JP~nk7Nyir@z~lMX%cX<(Wc*v9i('
-    'k(=K>SZZ>QbEK7Oj^;}vD3RG$MKiQ8qV2^=3o?RBvGVw^g+^6P1^HZtWGVR)=LTGbu?UU#v;3y_hV|M6pH?%ZUn5tXpb^UXxz4Fs'
-    '5vE`_?xX#ln^B5l;)KS>Q%Z{Sh-VzRBPLyj%rtCbu<;F=->IzMwx)!DW5eG4$+ckhNsTD&0|e1*1-*awdyMwIt1J32j<@Xq@h~)P'
-    ';P2MqabP3pw^R(hOL3@-*EI=3*VUo}w((}b3a*=g@u!P*i<F}knzWIaKqBue9!6)yy(;%-*g@yfmxCW22Mtq22on2_)_)q|7}s^m'
-    '1L;h9mpJ&LXGdL@%!6p#3{3nC$cx)Ffk34o5IhO*3_$^3*Ku4dB5v0@SzQO~ArvFYU1V@Wm#?(_Lk5t5()?>WI_P!6hc5=x2O@VQ'
-    'zG}m^S})!w*|%O7Bd;KNYyTow9US?L!M>7rq3O{D&uE|PD01XtQ{r}0yYc>7P;{UC4_ychk$Y_OD>=Xr)iuZ#AyBqH`}Yu|3|Z3r'
-    'j$xJiR-RNV^xXKXHz&X5ED1k|K>aZEqPrl<070gqyr@6V(ll9cIfsSI-|uRqeNAL;dPc{fg&1lT=B>|FJvW=|`bJfitY)_80D`BH'
-    '3ghX@fAXXtV{x<QZshq&NYDNTKB5PVD9wQK-Km~IVzH@RF9%h7E~m+JrPyJw9fLlOMB?7oCnIkq94?IA=I63<yFIM#glui*`Gvx2'
-    'Hy^#vFAkYM)Y3_A3={JgI&CCWE?J&X_{lu?B20eXm*lkbHjV5jRf|O(;iJF>4hUW&N(uPq%oazy=7Ays{f#&@zq5%=f>K5Jhj_|!'
-    ';+&ay!%z}d*A~u`JnMi8&&}$bf`BG)5r(<7#d}j|uF8pFqgA$p%1m@uVG|y#^I2k`${3{(Wj%;Ou<rpOcvxn6Bm18JEa60_w7Z?6'
-    '7U`a3zv9eg;$WAbT_r&&n&6}+?R;x)nb6G>3WCO;Vo-435GXi;J}O?;7BMNI>XdSoLCp=5_`;iayadJ@<4EE8HDGq0j4&cbe1UXo'
-    'ft&a^1iuClwDeg_n;3`W`Q@BWWS)y@%O`Bixdb6{IUo&UK)hv41-M>sqv7k5=x@4BJc^)KHTDXj0BX8ok2W`mh8ut4`Jc7)H%QjV'
-    'pF?1qBW3tP#bYI=J^vzqB@)Svf#-clnw#K_2TQ>(C1uXBYZ#T3BXUy-lDL~^&-n_WaKY+QghVsS$Wg+GlfS(h236bpZR{CtwPijw'
-    'abx?UN?T%Ysnj{*bUsdri;q?{jX*Dgx5QPOA$4ow|Dt}7ig;bqjIGSvJL1Sje7BLK$$4n`(~H+UL*-ih#3um+uWem21|I#a3XdJ2'
-    '8CM;SD>YRn2RZYtzDW<WdYwZ($U-l;zC_9V({DHcn`r2|s1CR0k@&m<D1NO)GHX0b_yP_7KGoB>+`yP;{i;(64xQ2{3K32DB}l=A'
-    'm6>iRj;)rAt~ptjtB;K0%w!Ynq%MFP6YJVPeL|z#1e8ayRhVs$ACE)I)@6qa*?u?B=KD+j7wl!v`Ww-r9Eq%4@4d=Jf5y!*-jYWS'
-    '(;rH7>DZXoQf6EH7=8j<9Tb=1JpxKrI7nqPlpN2lDnvasHZ@YIYVn!`<H+H-32qdrYq83USbY6NQP&OD<O$2aW-xLU^r?A~&Sssh'
-    'hkYbDZ;np15nRg2R_At?3DS%m)b6H=wt|;|C8zsy^ZuhBP9o{IcmsM<NCD=;yXphr;M9*nMR`X~l2-DwSOT_{wutnurbEve(m;8_'
-    '=H9%SbH2#nwLhq;N5zrc(gMeJn&`P@ZD8>YCW{A2HC!Sci01+kJ$M$6=XAPW+nZqaha<3>^%>lT$kekUHrmrxd#O`cD?JgNBKtrl'
-    'of!0SvlPOAfMUEsCEx5d4sMx-oQDOfKIP2!A#sL?C?11iB)3R^9d47M`_P*p5<2tw)qB%0co(Ny_ZwatA!9W~23uVsM~qIIY&6~A'
-    'QtMR1-GYs)&hmb=@_#~YY}~Lk$%MHLU3b_MLoIpAEI$*WEh4TIacq;e=6J>Cm`HiEd;fz~&-{>O?lg!)u#SuTobm{7U_Lu86Hcc1'
-    'Nfs17ZJPeWzSp4h5R$z*<%3p%IaYpV5$=lL0FX_fXdm6lUzPl`8f}9dz`JaCEC~*Q%wF_0U8=u|8R6)F!vk|YRE3buzXxXqI{5YF'
-    'h)K@gSWL=bR=-{p3*Q1o=*wv@FggYo1_}B-e(yB;GfnpwWKFEN5H65t2CiKyrL5ViNd((~rn0Be+9*LtYhq5eyEADG3mItMPVN;^'
-    'kCfja9ub6};jVo_2DRw@06jd|2jT73m(OU^R%Xut+FYObec`vUZaxP8{nv>&l#o^vI@)Wog&P*xPo_D#cD{hU|5kLbnbCH}O-<Wu'
-    'Xi^M*I<@`o+l-N5INbbjfYIN>=NdEKQMBcX%ULmyL~gTgPP3`D9FbA_;>8&xhYj-XFcQ8iZ6%OP>!vHMa0z-$`70cmU<^6o92+M9'
-    '+!HzUZ%`O^Pp&nG>qn0pKL1eW>XdN#4vlktqSc|+a0VAn;FpJn?0kqt`<((4w4-|92ArB==_Mf_$`%ubD>o@|0<Rx|Fld@*tO&HJ'
-    '3r5+NEL+7sjodcWL=ptlF8b#hVl_rcAAEb6k@JIaJL0z@HBAn2E;Ai{OvJ+@Dov_CrPr7{pg@xt-kP{62omewlCRao_?Eu5nGuuk'
-    '3zd6K8tE%(>?~pesO50|Mk2s`h*<G5bf?l(=knk+Vmb|5EnwO<V47|A;4<sW6h-Pdh(NR0srFO4tSVM$=yOlXHaJoQe%8jNW#}iX'
-    '^-opejxae<<ICh9q3Nhj){qiY=uXbg*KzM2A!#JC^s!-z5s6%(RuW;;?Erz@7SoKtZ`aQ$JG-Ca%mGsCxM;mlU;$RFjkBho$fP2C'
-    '_N6T_z`kAesA2t@X+fxHw%_bW*d^vw;7TX-U;ao3C)Ie8#U_4mKrKMMAOAsz5(C&mfjn@U_(!~%-l&ZN{oa7J^0%Xjne2R7omLmf'
-    'x^{=Yv1W0E7R0L&aS8U%XpLOn;c@DCqt1pdZlhQe`Vhl=x+dxqB{C<PU?43_gt%6{1{}BYc;jBTtg*j}c0yW8Dbo1jB#q%y&N(wU'
-    'zklzIE72Q-&c@*OMTpD3_*H^eJu(#P4VvtR8sKe9<*p(8kA2%DuMF!g;^Qtr&oxN5TrVa5QV<0KBUGCu1@FcVrogFQiv3a~%Tj(Q'
-    'S^XQbwp=Kgn0{b+VULnvt5DW0wvuHjhe!+SNqLF9YW3z)G{X|{oy(ANvP&ubNz7#CanDp@w4bzN7H)_SaHU83K@~gI1Y|bIiGzU{'
-    '6(ZbHJe}SFU~WEN65YLiDpF3OqO@(XzE2TO1>ivWoxD^JE33&4^~YSuIF&(%HqeDC=(>Y^HhnI<?Oe*x!G1F5W&k<4<;Twt+gx`2'
-    '0&A$r>w^Gh>D{r^6^mA|e(?)!30Gc<l?xT<%+_Oq>Il2Q|Dk^v2SGGr>GH<CKQX(IX>O!I!4Me)fa(@2*>+^zitS$ec6$?`>@`+B'
-    's+q*v*h`(MblCnuHB9Eo6$r~WSs=0WWyEu4RJVu7U)s)-2b3cQ@v4;R9$=qIktvF59A~3Zt^cWtgPJJ?Eg(%>dlTfZLka(rhej$;'
-    'i>fu&giuj^BbMVGBLJ!fHkmm{N9M>sM(JBw*!`F#Lv$K+A{Jam)9t1D5_E_d4B~1?ZwrE=e@}FtT7M<-vmRh4eyv5)ypXY!dyTSs'
-    'HQ611@xcT9H5#bX6>vIep=BrEiSRcqVsrW86raE(bLPu?P{-xRl11U?XjmoKQJM|@aNs8G{5K`MhD6V(BeoHA)b`K78n@p9#xjR8'
-    'LuEM`tnn>SEjCK^$xwG+-0Vx#8e)KZ@OHEZVe=m`4~Y4~m3t{~r@n)2%ofUi`dm5lF=w(Ws8MnmX-pDcmuUXl4l)8PX@AXb50QK>'
-    '7h?8fEzEd{;cUMgjI9jA`H|i4j&#kk{9DRzf&iMAZvs(r5$}D!vN#$>XLIJw(y4t8{92bm28N6fa$R=u3xZq;P4pf;;Ibqgik%6e'
-    'HC-QaLrCO@aL8XoUqMmGjQI#GUUwwe?;_!vh6N|05Oci8U9g(pp?<mZdo~dQtaUjzz{ylCp>IS#o_x{h^#ZdA%!aap&jTSbG`XkY'
-    'vy+6i$;PgDl2kvSWBeyzsw6jBKME&A)oF@QoitSwHHeH+EJd$?JgxxNU~r}Fdcqe&uKAJhHdl2``;bz<vX@iMF5S`fkPk10XDj+l'
-    'dM*PvN1xSVGyTp<-19JT%|2gq*>$;6HGMR$LyEvd+Vy#xU}7zD+te;Pe@ro-cWvoHER0Fl;njlH+bCWGs4g4Pe|omtz3CUhd^UzL'
-    'K=HKrsf$`55nc-i%%Kf1w0ww{HhVPWi#<!2_X$1S48EJK7=N5Y4Jz*(A1&iA1~VXR(|-4sx;G4ZP;vb&=>CG*!0LSX(Dq$uB?D_~'
-    'B#M4i0ftxcNJDv4ZWJVo@z^Q>T|Oof*ZT%6!Dm~#lDm^i8iU1tAhK0h^~A9u^DI+gXBv_-#Z;M0qMx0hO4=d{9c#rPJvO%#jM4gM'
-    'mHsN*d8$bK`S6T%OqZT_!Rzu~{RTm_iNaSzZ*Vx3K@xk$X}o+4zZc_zR`b7A(`=$_EhVG5@;@)%aH@dGpzmM(5K+MMN>U{Hn^50a'
-    '>Y_7?Za<HvMWPK_a(Qa%J?v%(o<~H@!+rnAIzj3QoLG4VhkJ13jxt>=s%N{n0|CuFEZz45#LK_>=dj%<S6J9V+Q<f`@Fe(cW0u>0'
-    '#(8lEh?i+AVfPIVu20p;#>q)Gc(sj=$TwX5zUQIGl<BactZ@g5Br->Jci6~uewzgx3je0xXvSCw5~1#mctoUZ`3N>&m9?8Ty0&+$'
-    'UL&ei4F>zI%ceT+7eO|wl|uqYaF6PCo1E*xswYpCsH(k2=CCMOGQ4~<4dFV6W!{XDirnh$n(M1P-X)p{@i^Rw;OFQ_yHJkUQkGH-'
-    'yGjhD&HojK^ZW@WlnrfZt-pp;6<nzBZs(p;p!Lg7*y->w+JF)#R}rHu<TqpBP20lBe?b;;ylygGC~-ts*!r78Lg~htuP^8W?NuSu'
-    'C=R;0i2sY^tO&NK#Y8=4em5)co2eWw*r9*p`H1eRR;mfG`n7cbuN(ey30DcN)?H>W^tZ@yZX@1`;C$JJyfkQ9T>2?>g_#aJzxj4T'
-    'H8UhjK2`W~SIh=rrQJ#1iBmzB07@O)^H=hCx}<Z3;&_TT9nsJl!tt1<67O4UGxWu_r7g7iVVPj}e28<1-BAkA4n#^ddOcxe(G#+E'
-    'L9+K4XXYb5H}}1j$O0HjiY6Za(ddE)s41r_?d|iPW>+O`yMvi0fEULpuxye?Yuf=ZM&9Sd0epP)qKQ(IF&oiq{RE0I;xaYprAuJa'
-    'wp=a;zWE$I(CEjHmiyZcL&`K)CWeQfQ>%ZTsAR(cflBe$1qf=>Q^pVdBo@BOKRG-TlQznN9Jh8#yR|H%I`=mj{_{-gn9$os^bNwC'
-    'Q->5_^XzwW8p>i|jbV)_352F6{S2ADY$MZ@myhs_*L@t6Y11@S;B2kAPs<W}7welq9~1)Ok8KeeL2~8;t0&y_JT?G?X$3C#w*qhs'
-    'D48t|QM*-kte{^9la;23ED2uqT1z`kWMn)~hBHF)tFq!oSi%ZkgDw4Z^}EkXyIc)=wXUB_>0k`zy?PTqu|X2!61zc?z~%kd-yb;g'
-    'e5~hUmB1VF&+wO4Zef?PMWSA5F#({`CSLY*?ZsoHDpf91-Y$~c4?wWemU*GLg$|qfrsw?U7sXU!3GZ2V8&BgH+OcR^F(ec-`#aD5'
-    'p%&Uft4}I=_D3R)g<p@u{dtB|KDeRp44Dtei$>V<QSC%K9vt>Im?W!^{*FS_J{Xw~jF$c1&2B;v7PQ<#5JJ4hr(iJ})ww&tUI|P6'
-    '7v)^v6^ipk53T_wcX6pdhyfpk?ROmxuX>$f<uA9b2enB9dG(TDU-H%zqV)Bfq4+b)b}wn#SV2qypgh#fNsoqXr?sQR`l|1<pB|mN'
-    'kGwMLN;c9Jfy>ceX47E?Mff9D)5x^s&N7w-1UOOBDH}DiZ-^$+R;ra%FLa-n_x&Tl$Rne&aRge`L8t}l2f6XCy1{a!YYcS`ad-KQ'
-    'ZL$$Yv32a&2^^lUufA3Jw02heA<iN*EVOMiI|L2y3?=31$YPME$&qzRi)JT?*s>i}U-9f8U{B+nb`Bx{{P@{$G6I-(P9I54njWf*'
-    '5NCDW)B7AAu=W?_&UTW6Hq;LwSI;v))PYSqTD7$cC1q*vlse((i6j9S-DUJe(gD9PW&($0em*uj0;Y#l|D`gyoVlStFv*Bugw||C'
-    '9K)6<zWt!NlcfcuqJdbXx5_{|@<fzwO@#MDC28=}c&E)>Y#sEPwy@;OOFz<FaVJl<Na^+$e$eW5CnEz_1wRZ$5O$}Fj{qFX{%nNz'
-    'Jv}kIuo8QHm=%L-Bo7@BwH_|p_ddwbtTc?B)&8|j2l$f6!?Q^D&?dXO4%qsyes$TF%Cb?#<j0o}!0pdqZ_Wtj*W^PmOFt)&U#R%R'
-    'X}A)`&xC3IneG6|dJX=Fg~e4R6E;T*V&(G4(gOl~DH5;K%($zr|5cQin4Ml(pGewSjcc4Pbfm#Ww&10~oxchlBkaGqP$if9JVBsb'
-    't&1ZC5Y(LJzcnjn&LG{4I}`F%s|l-V5``WOy#-)%4(VM9Vyc>yUDTSzC8p9^9=f_o9ncgO$kV>?M`E&#rtA_tfMVO+HhW*&$Syig'
-    'yn6GU-pQKFF0YH%l!m1*FAc6ypqu+`iGX$4a936uw6#GgHd);=-XkP`W`{$oFQ9>}2pYQWdH-I-N9i~W_WV{%4vEFl-UvdH94mBO'
-    'KYGVk2}8pFxmWE6T7E+l04E?Bf2lsb<NCXdPZYuZ7@J$`hhQP=!g7zP<P}87EJ^Dq<Y9K{C;F`nS2$D`-P`r3&v*lWCg@rx?MMtc'
-    '<Tq#))3T+63T=k{>lxCf$Z*-5(F9VnNh+T{b<+E<rt1v`weCuli@;H=7{5%alLGmE;>VnY)X8P+-6nkmT=^g-15?3k{2R;?q}yv3'
-    'MwOr0G{vHV_dG6E{*NY@%_@oPB~s}0cYv#WZLWPGz#JT6*r;tWtv5kwh-*tWB;x6EA~uM{AOTbsZ2oCqm!N&}8(D@j?2w)nQQ)BP'
-    'rX7$nEk}SL<b_&ioPqKUotKMhn8V4;_0V@pC9;!QRj@kGVFzLQpvCkH9H+wf3Wvkyw-nM1+kX<4f!>wWd;W4cok=DRb{BM@lqbr`'
-    'EXq}%Cv#S$3b?p2H$u6<4D4wg5RWHNQ50?rl5e`y`91w=cZ7BU48+mZ;@M&K*A*{rZnb~`{N9sWs0D;|tf#6@`~|d7Y=?{I-d0ln'
-    '0a&%o7j>MbNj)I4G8P$(i7F4mA95OS+T3<(!Dr5{yv8Y0=W(`$eo}J!RVHaAzpIBhzSpZ8zEcBJsZP(@_zX895S2(UH6AK)MtI7j'
-    'uFLqthkTz|B&eA{txq@qP)~_tH6b(a$t2_y@WWn#MsCD$3iTBc>fVYQj<PeHNDlPc!pfq-x3st=8)-{3Z<rFsZ+o4Ew}yqb$6PTH'
-    'D$#X$KLI|j)=b<(fIZank3q;YjWn_FyUtl5x*3oDjO+3B8UW*4x%Ce_8}_40OW8%Kx#pUtVofMPB>b=jwJ<-qR|woz9LUYjV<Q60'
-    'BLb^b+z%E6g5ur~L=#Y$L|U&Cb!*fszvm8avUi5$wVZGW?yAELRS=k`N`tvxlZ@&r_tP>xfusP07rZPKXZdg2KWFzft)Dp#vZpW2'
-    'j*3aM{Hyz3kN~uDO$MG+QJL*`COyRr7E(}`2!9-JOceu&tg-FrniY2{9C~{P|6Nn%Z}DW^ylBN#8zsGo-8x^-3aMTL5l)l)**HL('
-    'FLS$Yll_eH(?I?w6y(h7sqo&@dRln2yz-Ci6D{7cFVNESd-<8^-PY=b;Ve@2P<Kyml7SKZ)JnWVuFCu|A@dWUc8&Wh0@@viEN%oI'
-    '1nE1+?KSot0=;0?^vzp?`8HAFgf#F5l6ZGgzje@#UX{6wcI!t^z{o)`H|~&Z%3^frDJzp{QNVz&>j%DPn*(PjKx_IsD!x^9Yz*?J'
-    'goAs;w?3petUc^yTb_!oO~{5)ND(1iIm#UJTOJwQZBJBy+aEZ(dwT?$PKZ-*0C8cT>W9F@M-V%j{|u}kU|%!-+IXkUI#xzJuElZ7'
-    '`hEE@KQNU+yh|b61@k9my>4JgtG;Kv)CdKHcig{Co`j}wV&1>mt<MY;c#4PiboBOuFOF(_xxx!Rgsp6Pk`q+cRNq=@0?og|J)>3J'
-    'M?}Ka2cruN8%@oJwKZocb{r)*JFO0i4+$_Fq-&)Ty#vfG36Yk#2bCg9n*y6CJbu_<)g3-0Ild11ZK^+1O*(uOKjTmDg=J_@l`Ah6'
-    '9x@1>(`&D&@S100&f~zig01{miL}bfDCeu_!x5mQQHY7hhV<xH{ty#p6Z64CP1{XC`Z5r&RbgX!U+D*Xs8O*f+Jxaf@!?+RxmQ1i'
-    'mc)EL2E{_{Poc~lh1>f(VhW?$Fus6>vtpX;cx1mKTx}H@hDP{RVar06SF-+;UC+@%Z-tafHU&o5=1=2*jB2{446UMqAQsr_^)-Qx'
-    ')y|9mFu<7xiQgB(*Mm6B0*>yVFFAry7}Yy|LN4+)=qiiVSt;BVJ@Hm1g}7+a`d=h?<_@fQo~{dXfjGqy7~@#JYE?fWgmvs+1UAu6'
-    'u=B($WsPctS2Spw<i>uc*S{LL#T7ZIMk)1KS}>^_%I?j4OpK!ihBmVxFOLGKi}j;|XkrHY$c!wO1$BpZMvRnj4+6C3^shUyk?N*8'
-    '=z}ur!sKCQE22r@risB^?9h!c7duwKIpo$kmuc}NO)J8hne7aV3RGaqUAJJKjvMLJpaQm@rGsw@McI^7s@Pw+9gD`9C>N?e`_s+e'
-    'kM4+dE)gDABx?vssHLSXj2O-5$iGG1NDmsVe-c6EA_POwm3!gKe<G?zENnn&z?&aEPmGYVJD5dymo)lp{Bs%6g^%?~`8+xbc&Px>'
-    '+xa<{E8SlR-f299*8?(nMun2oIjzOC<rFE*Eaw6QSV+yYB}pI%uM3aOT_M6VH4Q)EwsTF4!&!LY9Z@St+1fwu$%b1e|Le}Fj%$U%'
-    'tkOY-vTR*;h?b>F0d-#i2xo812Oy)5-`YZq>#QutTTbUF>jwEcw59Ab=rpm*-DL_H`Xrshi3ARY7r_>=X@tL3mJB{Mub`_6)Lw6l'
-    'jp~gu2^9rlE!y=Z0aK3f3{Ha_`SmXT2|eEwd72Rz<`Hr9^fBd~_JJp}CobTZYxbajESga-#!E$J7#N5cNqgt~D#V~iR5VqR6Purx'
-    'GKBrOO=%{$8$?LZ#1H7RMoU&Vq)_pv9M+0;V<<R@Sr&b+M_)xjLr7Zst{VT1lrB5uZLTwl%cg1-J-uOqnyjH`sVwT{;Dfv!%txj%'
-    'ez%7QrK>elbC_}hrhxEzUO&ivz4Wr?f+5uVH;r<unC`ul`-Y2keF!|UIaOU}R63d;niCQx@wFq8#c>&DdePhp06i!qn1A6%R5KrI'
-    'eJf{C6geGsY+kQPrVG;4?>o)fH!N${Pw|}v09KmATQO_wD;Vpv3WDSa#A1~p0}~!dU;*jBVg$feDv;;UH@42#7=7FTY$b!Exs!i+'
-    'PdOt;k%EU|TrE_kizVj=fZ-G)KJ3BWg=T5$EtWkIY~QBJJ;0xDwDEx5I6>poyxVg@Hk6$Tx(5Rh%x+sTnyO`fFT?89+((M!9xjWm'
-    '1o(MLAYm{d!W<wm%+@_PgQ_Z4CU(fpC&uW`5<!F5|3SW^pjYZZ%s$1KZ7#*4%)wg_f2bKd;opW<(<_XZIL_o)+@7QayTaH=z|X6b'
-    '!1wx$XA-_R+(vi>%p{p+t3g?gFg;0o>+a(XjQ3;Dz}1edl!o9hu)2436tmPzzf2*%^3a7ujr8=bHBX_@-DcpZS_BYDaWG_YAGWXP'
-    'HDTE{8FMCz1p}MHj$b+wkUvztnyM7Mwsx7(H9Cy5_vZ)}m|E?>S%#t(S*~ZW#nIV<TSZicn_el4ojso&{61h=C`*#f1!q9P)z~7?'
-    'j^ybL+rO>C!F>ONMZHFw?)+C?h>_DMX`hPsOi2!{Qr0?Gl8d^_j$Xs(L9~&nN(zD>^NZz`>d0*ChU|l5JHHGxRtu=PNgt^pO>-%I'
-    '^(+_0^LXaS!cnJ=(M3>~yiIFa=Y8Ci2x{dljWG|^sdNsn&qH*A?p}0CAFahmC2>nDj~$`cys~a8H0O0EIcqII@>QLjw40C4CU(6g'
-    'ieILwM(9RyANj?&X8w!nW(FRNus89N_|r!@)W@D=6CW~K3usE8*+t^fVUHgId2{%UuEM_?1=-WS9!iEPXan)2Qp35{V(J;^#SfbK'
-    '7iJFc&ponTpggf7fj!3Yj2OxCT=4rq5)<4rn1x+-1fZ^&gu4B1pzWjUvEF4+xH6MO_$o@EJ?DVlPJ-;uOw_Z=RQBjjwg`ey;%71u'
-    'YX+hII(c7T?ADu(qz!T>5ED%HUu4GhJ_Wl>`C&3vg75^YEZaS}5rYu=MSAIFiw*9`lc_%&1~ut1El$P+gnprc0~llsmGbAF6rF^m'
-    'e{H+Kp~R!XAxGwxc`BWFg+ew77SN&~U=!`im3Dv&M^371)GAv5v*r{IX=JezaS!*mEL&WL2u2LxYA?dG6*}z(qQh@XNaPnep0j%#'
-    'ItF_{he{Qp1oED*zID}X&l&10X*;mLP%5H4J~P3ay484Q54!~z7V8sFy(m|f_p$%jO^!Hh32Wt2*~fNzKTyNw5yII^j7{O63w4nJ'
-    'm$LT6kL5)VvjCaM<;e`x<OyK}Os7m(!GhZ4sIjHt;`vyR`fVwsF)%p@quUu{-v(xt0<xK(K{OoNfPa-!gAIdLfogOMn#|6!W410A'
-    'Nn|t-hr<I(VS+OOUF|@Bouu2CSEDLK%K=`%s}4JL(Bi<c)KlfRWZJiX%?ZTsHpsyYaOtm2qdtm6V#b_~H)!9h3C#pam}gMFHaA2G'
-    'TxF%b`#^<2dUd?O_o!DuB|hB*j$V8c0upBWmE`*f9gKGLe~y*@2=+tXJ-&|=U4jov>@7J3;*c5t1kIoYuB_dBBRg8%#pF}~&M<bZ'
-    'j>6hxEHs?Bo4h~xs>pBnhYP)GZmrE~(CHdCAjx@YD2ZLYy3R?6V`nyrPGwxZ@S|$tOm-zuMFs55MJWYwFuENwV(%^v*){)3r$1TC'
-    'w^w4q5VEp>OnaM}d{sw1>rer8EVGk@$Ke!@GgL{G-ao1yrKpu^Z<z#e1^0FZPGZ^l$Rr1U=IAeS5md{_B;DHScyJ!?frD;Bwlw@i'
-    'wd;yfUQ{r(wnQwe0w3k<4mQs<z+Ia8irJSR&#fD!lGOQzV-~p7B6zRhR+#mvIcmYf^@}%Z&XU5txhuM@@FM^Z+s_r6==*KYq)1m2'
-    'j&@&ObNeRW(teN&r^kAR)6mBWvqmOMIH!ePr(SBPU!yiPgYtyiy!7!Vr4E6_5ksbjB>@QL&n-!ae&??YQbk>5>W4Q|k{XDlDoU3u'
-    'Y~VP~zoZv4>Km{@FPqr}AsqgL$cg}PtXe$oy8@K2S>{K}k^aTIW&<U15W=6_F?xsOSa@FYtQbJBBBfN(Sld6io0@^A2Z3rCkxk&e'
-    'E_vxrd8#G(-{ZaNDyPY?Hvzb35B%EwwP_I8UGj_)ptS0knbY^#Hvgs=<GV7S1>Gyze@Jn=%3QQmpsp~CGKAf#;x4!`NT<~eRkpke'
-    'c>;qOw5L{#qD{fOcj*x*&$KRSw;2dIjR?T(l2Pk^s2x&YR2QQ_LR#wMPai!kOio=aeY3I^Y$LB(NqHB`<NnjuZ!&EJj!Gl_m~V1<'
-    '*qbu&*Zk{kyomXXNWWr!-}-zjIpjW_h8ewV4HVOn=Q{~+sZ(iewRpIYbnM0Z_IJKLSE}^ro{^MxmgK(r=t5$DgNeoanQ6aqXvn$@'
-    'qmsuVGoLJZQ*1655P&hA7wjEsqQ-Xl72Wj)GnWH2!BnbI#3smYag0S6!PU<N1bi*sLA12&YrMt&2`z(BTt%UB=@!lUKk6mfJ-`Qo'
-    '6wE(6JMZU;enUK^1_V308UIfoB|8&^CO&gpBJT4K2Cw+>BVvq?f04a^g->+e^1YOk2nm_II6JQ7Z9q@+<4+^w*ee_iuvC2iS2hQO'
-    'ahAw_!RenH;#fRTI35Z({y7#ofa$j=J`Awnx&xD$+j3DXR^lja<9f<9zJ!TOyXim%2!ChiyhDp6ALzIrig8d%bXP6~@K+0n5*EpT'
-    'mL*F?ZlM(O$}d#M#g$K|6Q`n+mUuPfPDg4*=`t#)tnuI+O(m3NB@SQjhWUl1af|y^Gsp+0q|Qt9dFtyb41T%(u?_%afWqD2vY%ea'
-    't;IFlJ5in3C5$=*OFMMjz{9RZ4>lQ=<U|8I9Lu7+E};kNoEiv;J^xOsR?KxAZEHzfNV{P($!P+#TsmL}oT82Ehj(_*SjK)kp-ej?'
-    'obZsa*GTG}Jm;ZOh&=}bItBM{GZ*fD?PCNjKnFIEJ~c7#BTN~Ms9Ds9pe@_W$X0=iPXp*C(fl5Pwl0Y&591darbgO#3`tVfGk-8d'
-    '+ZPx0G7x)A7sZ>H1CgIX3DTC$c8gGRHqvy+dZnrqNfE#2;ut978$!}uatmU68YEG(+MdEN3-?LF2&=iV-!##jZITzt4GQ_MvLh~f'
-    'h&`Vf_U=A|r{O%gA{^3SzP&DpA3y4URBq_9@c8|z004A?z_^snHnG1Yp@dHp#^gNiC-aKa)i*uGe#cML?D)p$<NSZr$?fj~zG<Qq'
-    '=cvyqb31lGQi;>I;%O=UP!@P(uUvr@n#WMvZCJDbFw77bq_<&bU1+>sEpz!Jk?!Giq9;2Jsr1vi_pgDSbg%kKOOYy51OiJNpJ1&I'
-    'qpO>8r}ZfWhnKZwEsXW@c`#={^du9eCh0stM~I?v0eOKtD@q7ITUE=SeRtM3yAK}}!p?Zb>Wdsl$Nht_8n9SqhGtn=B(ev=Jc$9W'
-    'S-6&OgVGlEaSHuF?!Qv^deT&HlH-UScqFC;^1`V%424I_znjcT$nDijrCX2NoMNiN9!#nYzg%#aCl}43<+74-`ilow@au&JuWZGF'
-    '0h<`=7>1QH({_@CbojC&=>rd1@NO4WKrEXO>zxCzj1J9I>Fxl?L-k(wE%rk*=PZY5oac%_OX}XWu9C!U>14wFHy}})ka0L8w?`>7'
-    'Qn-({As;$yWK1hlgL9t&o3cr7s+EHA-C_Xi<Lp6*@rp02j)rPexYIQ@mrcw(BrkxMDcbPP3s0V3rVGK2GqbI_`mMyRqi1ZcKz_oY'
-    '+zcH(^-)?XQOGz@`V>Z+={PO33xQ|Npw1g18aQNXlN43*9EI^Eq5Bx{&o%ebQ?t!8WndF~S3D@>en=5tp2C5ffB2VZcTuZc==4Ss'
-    'dvLs!8W-)WJgZaG^YoI#aootxsHQb5lj4Q~gaVy#j2*E|IYz6Nee~kkt?I?Gk(7=3`QXz&QH^6KnAb6A7A<5HH17*p$lqM2jjrHP'
-    '5)Af#<ExXbNH#zS=z}d>>`XpWfj4uY<;H-^b9h($#}Re3N@Xb6?}*P5&10V!inykP*`q=CW{GO@E>Bj@B)cn1`M@lPOb3Vu<Kqbn'
-    'vmOepyEt=<r6hZ9S3>s*Xi9!1Th5eVj4b5ham7(rk|?cL4WB?49)s+6?}m2Sb?PIp3tNBc6W)t7xlAu2jO;a(BvFC(QB^jLgMB)s'
-    '@1L3A(-6df34C9RiC5~%nDf&X{dVd{-ix#CPuED!u4CRX(P$~?DaY_H9sG{WMiBTwY2XrS*NO%$Y68EaEk}_?4=1GCS7pR%P(JZ~'
-    '@^>KiZI$gOZovC}wjeNRB@)U_F(%C7&W7yxYH*br20aIwYe)K%KeidLCTXoW<+%9AX`lD|$kVItp~J*BMtrW#sBra*DKw9<=2!Jk'
-    '?cN+D*v2p}+F;a-SmU&;DIBZ9`6A7WH9#wlH3%y8jG%I*CCw1U5c)(x(BrN?)*pjX*~h_Jgd>+1t%rI7aF5K$8Um`NeSw@X-<;D%'
-    '6$18E0jPTK(kChh6lilRfb(v&2vkw(=+EY*BcC7rr(zIL=nQ0n*tw<217>ZohUu@i??a^sE$_*`!plg_<6_v$HwFxnxdK$DAz0{m'
-    '6A&oKq0a_4{6HoUlG*F2?HR^U2M|<OMID%20WGWRr?%(_I<yLWpfLDm1t-rY&S_~GC-4S&xvqegWax~i9x5WzJs5s6%#K??9MH$C'
-    'zIc9Y=dbBmksekqVfDRW#UP{#_~5CriY2Um{S@K2Z&fmOugN77j}y+EFqVH^cU;9UXs5#|RKp5N?`-C;^I^=XO#7<5f{(sdFQw6j'
-    '*X6M^-sUYeK-?QT9*3U*Keribaf`dJFTq+YPp4nXLn(I)j;>V0ZIPElpxQj5Sa|7v4?)l_#k4srj^6u8_yS#~<`GWi!rPaB(dzYh'
-    '9pVV4Ls7C46Ety6=b<)f%;20?pNwqX7Xee5#m^-W(RZW<uE_O2MevO?Pl1kE;Es%knV7&p_{%LTax_R|6~vjQ%d8uUk@)WRn%o_S'
-    '(@Q4-rLAuso25RX+20Rj9$R5&{8mWx7KWnZuF;zwejdt<%dgo6_Xo#k4#54V{e+V~b%Wmhxw+|ElpSI5-8g-zv7`Gpf~ST@=0E(!'
-    'Vt?HhNJ6`^z=U*qzQPvn(geFxe$Y*YRXLot0RU75lQQFbLp^=4U$~iT7$({VPGvOfQwH!&V#Je(Qeu>}$#WM+a8u&<!2J4+1zw#?'
-    'KUZs?&Or33?8&Eu9>ZF>)aS#5SDlQ7dcs}<6hTlffv+6<HC2>Pd3VUAAsP!bsh9T@ka`Ti*P~vg4<u9SHsZ5YmYqSTkAJomRyaky'
-    'dplYd1uw4@m#Ak4apIuBepa7-yqBwA8HB8Ib0@5Z<a-2VU1L`5@|N3c6eH#%^c7Ontt1dLeJVm@blH!sqx{f9rLVHxEi4NpIX`1B'
-    'LN1GK6*Cco%K`hcfu=QT274`O(Kmk|Vnu{rGw=nEFH&`FD+1T7LX6r^dO_uA_O^qR6*&S)d@4zb24*r-Ad(|G1OzO?)?s+W+e&@e'
-    '6xTFwTU`u7Kqp?S8DGKAm{1}W>j!*C+1?u1-OQany&?`|5{?g%R$fUJ(Cm#7aZ8j6hH2Ed@Eq%M^AwF5l0>y9W5&Z|@H_)3+#Mju'
-    '@j<E{oZoc(ae4N9jq%yW40UIQX%ljeEdj^=wq>?!cMo)Bv|zD!3j&Ya_)5hl8c>kO+~?quFyq%2?wg3&AStiuR~&%<J`3DfFwW}?'
-    '-zyUSeMi1w5m!AoI>^6<<IJoM@`wG#bbKpi+ngHqghEo#WW?wMsoJSqVn4NcdQfb0u>?ybM0iSp0wYWf;f8+cNy^oq+Byfj1!Wo6'
-    '_;lpdruG#XD9}PICcTLtU=4^ZmmS|V<8i}Rki<yO65f%N<b}>di-BJmIfxqCl505D!`up6eRas1LQojgrb6^ZP6<&o(hq~O7q-}$'
-    'VVp={Iyf)uAk?b&@Uz3_nxYV}maC_F8hwR`Pb?DH=0am^KBeH%R<AZj0GLU)`pkah`JRCx$v~RAz7NxKWkOTYFVmXYdB4o@K(p{='
-    'L><?_sP#bje~=m54;BNz8V1QB*FLgjvq$Eb)p4J;*}4}z2LoIEGy(LW+FKSc^nToU`C(PmY#R&>6Rg=FNC|p$2hc$+&{`m&5U__s'
-    'ioIovC5m!NBc0mTFH-zMc57`RJ?5wFwk=myhMi&jS*QP<;%~!_R{O?3`3DP1I9UO&pBlwdKBFv8x*-qncoz3?3g@tU;%MdyMZgO8'
-    'q|loP>m(`)Vzj=FHuKA%c1s0w-;GcaR)E|p=C`Zu=+(v|VEbS$98~}2rrKOrub&+uHwF3-O1m6yDF@or5MO*xe(^pVI!rhHV=vN9'
-    'C0HMM5hKNE4gS(G(+`GT8Rfg~v+)t|KM0)pYy-C>^@t_?POjHxf*Fw-=9{-OpsHm!rg#kat}8Om%Z{FAyJcV7{z|Ah_B#@!Vj7tF'
-    'GiWq}e8r9K{sg-NZ;Rn`<-O3PcP4)_-$@R+$T!Sqge=4jypT(=O&yFTusgNij+w)3QrJZmVlbitH1;V_8p299e0w!4z~?6*i}IHU'
-    'iS{s|uAJ0~Ek_6sJpqU=vZ@<r?}hwk)~VKj2Qgv}L{cNj5G7m}WAyt^-wYG<p@}5&F-S>vvL<+|g`PNaaPYFnv}B>Yj!5B>x{PJ~'
-    'l{9w&*M9S1gVHxHuZu)Nej#STfCt1jUN>x0-_IY{fFR}RG}wPMz7%1(rJp6nD?#XIuN$fy@su`MW#2GsVE%Ju+Q_%(9mRDi?lpb}'
-    '<#hD1o=x|r3lnnqIxiK*WDf>uZE+AkhphtHktKZq%jj)<u6gWqR`8Rzx2G*R!#f=5d$-xY1y6xU@BKd$b{YaIKRZFosudmsoczu('
-    'VZSO&;z);l@9*jddhj!aysP&=&U@gi4UF3In&bLF^}R>DAzMp64=Lq^?UKU(<eL4e#NY#iB3}M2W&{M8>F}O=9C!|FPp1v3yUt98'
-    '2J0hS)P1_vqAu=E9`pw;AG4J>1TI+&;f%sK9Ft_|Lx`<mqdR4WBn(wrM|`X#LfuWr>L!x7d7503GQYt-cWgan=)89tMRISnWQhJ7'
-    'zQvhA?NMBib(+>1H>ZSWd_vLY?^NplJnefHxLfLd3J6}%E}%GhAR>D1FGujsEx`Zx6<BfP=1cE3pw5A<L&BV7kZx%AL0gtN3<WU5'
-    'U{!E$15AOEtU{vW;;KRlySHil?=(fDNt=(%by#uEQ=r)IQSGB}?vv7=I1^}j+>bX9%Lq_>fxgF5Y}iErW<Vz@+`wmyVKFc7^oRZZ'
-    'i>pY&QVhMxcKFvVlY`!damiV-I+@(KYq*h7Tc#=~VXP`J3ctvL>g6RR0J{l(Zt{p^jq7XCq%&>(8RofIWCDX&H4B0Kj);yP>^##1'
-    '*h8(M0dXkTGH8gn`K|U@Fh3$Bxa2&aiu5XOU-G1_;Ng>XQdte!ZVh^9UtvWc>7#aG1W9X1_QiYCdRurSY$Rj)^9E~_#Q!D;amg&y'
-    ';$gmk)^9twmr%DNTXI7}7sbvzCtt8zAyBdi!^?KEEB;Ri>5(R%8)<LQTF9g@7HIVHCWzlSw*-5W`*h9cK`M}nY5Ra?G%zIT_omf%'
-    '2D@}v<gT<;A=M(}!U5pReuX!tALVI~8-@IsGZt1us`M=wg93Vk&q^kPrVQE(>(^@?;WbU3>Y3E+Z&7|^s7E1a$P8Dv*HA*Q?$h*D'
-    'a?a<Bv%Uk=Gn2*3@wkDgF-X#D(?_A9BC4mJV#_yx!-tu#N)94-O`yNj@eP_vlFwcIAUc^+hxFegXNbO?ykSamZb|5~rz<i7>qh>G'
-    '_K^jtIj%&I>V3T2nhV`jp?fdd4E$J!yM2aVP_D#8$=+IdSpmIjO!0m#f`p=O0-h{AQ+=?~-ahFMk`6m*GECn4`?*rJwj3BhjM++r'
-    '_R{zugKqtB?M-;UDp8l(q}M+qR)Xy?Dc-rN8L~!g?C?sB<957uNfUf>I~->R>R0NR&AR;xilk#%Vk=StIaCNGt6YTULKA2o=nJiO'
-    '(dn8%wc@S(EDWPMk5Zj<q{jy+js`dgMcEMab%2Jx%b+CPI_vcvksDWZ=?EMzpKmr)P9U$mtKBW$%$954x+2z3eJ4M`-izHBVbaez'
-    '#XEQ$(a|PFw)R+CG<b{~kbl00!-8H<hG%CnjZc&2_dGEuH&2s+4Zl1!#8Vstf)+<5RdfP%jH8Id|Hv8%K#!D8Pr0&@VfuN~N0;ik'
-    'H2j$E5#Z+NWL|D>@(~9$mv&~M<T`EXHVAF)q5Q5drw3@NDmxBT6Woa9*p(xE>6=AF&Be@i#2!|^0u>XUyy**@laEUNc0%BKxKbx<'
-    'r2Ss1Kt`HWn&jQV?Renut`{1_Lq|f&Y9Zhy4*D@B&M@SBNo+tH{C`xV>00{%&{N9kFf);Ev7I4>uK(<$JOn7$5flZmQq&2Pt?X<q'
-    'u6d(Wi1uuC$T&dTL;Df%SgF&-8fF?wwWR$*&y>7}+frf>F0Wu=lmyXqkJ-oB6=NgS-aw?Pg?4$)h36-)=APT9(|+MeaD_j-I17^$'
-    'X~u$g)7uv$Zw|{`zq9@vY;1Xgdc@=Lq~4xVZzbFk@YlsLL5Y9>vfoO-4ULXbJHJ4OwnNi_+(pX2=ATLET+JL@XEv92Wc){5_2-wC'
-    '498E#0t!sarZ`v<HAR{L+MUW`K~AI4hfzUrM#GPHE%Np+U0Uag?{tV^K&OK5I*XU7u;j=DDmK~~Dm$c*F;DIgk?L#@%Gc(}v%933'
-    'cPRU`>-J@(OUKf#JGdo|{8$^Y7TTUIDFbofiwly+y+O1VUAEWn>IObe-(0_ZR3pKb?Iny`g4cLZ`}O6<!im&~q$sE!F6cmE*BRYl'
-    'mvVfMc&zy8^ew3YzV=z|*~B=PX;iJ3aEdhwQU0@=7@3c1r};ji1OxZoST2nw!^!+~{0?+&n*hG+<qpV*Q`~z${i3eEbN{EJb20|u'
-    'm_Z;6oN5tr-1xC;i%6TNUEI=<#}TE!J~K|u{87iJa?>j#you!c1fvB@5Q@jkTr8dxf#E5;vh)ssuW7AO>sOsOo@BPyrB!W0EAs!C'
-    'c}&?h*L3;29bf{`w2GnUy-6`+@ItU#ml=6_&uK8H{^F7=Rg<$i)npFT^)#4-aOhUmdL?rXO!>a%OR*MqED~5-t4^Qvy5MIE0u*Ko'
-    'd!0V(kniN5W3n14^NlM6_Smt>XD`LB1Nd+dZ_}JpR(y%&>ssrs+VT$C{(hyx3>o_4Mf@hpf#v~)k;0jQM9w38wHxdap!-J`-P4N9'
-    '{(G1{;c;pLT00DbK^mX}^HnT^)^IZdy(q$sM?^~BlbFHmwJY<tFTPNw7$?k-vA-14F}&8+nRqq$4fxnGjc9C!VhS(Is`O=Kqdn~('
-    '%`8D7j?;)vA@(ToTycsllQoO6PFIJ+#A5*$^GLKsp9jCQrI{K&qF>3P2g%q|0+~4DfKDmZDu9yS;}Ggy4cpDX{g|Y(Bg$NEt&`O`'
-    'C~1Fx3Z;3<Iox1w&&6GryH7#hyliC+f9;&g4F-^J3X5HCN&|^``f(c;2k}IsUL)T`;C6OGo=g90@}`ulrmk%`bY`*gIa_$g7s5}X'
-    'OC@kfp->besZv-HL`CFNze^OJvxcm<2}sS?#yGA<wcfwdIad8vijn4h*xg2Be#v!|o?yo0dPg(w)=C=SB};)!Cof3=<>XOlQiw~-'
-    '*R(nynCmP#Q&1=?Sm|9J^PrSENvT9Qb~J}*em?0%=W`F(@*oSy76!$5S=7tK_oVG?^Upy`lT!*af3Lm_N!1?MFDn%<QJz{s!V|!7'
-    'aG`v-NKy+n;j*Vbffs^}f3aN>M+f)KM~fmI$1*rVWhK1?b6c-;kK!VTo!sUuM-T$(+wvsBJ4`iBK@#Ye_L5m0qkwH)7U{9r*jf<k'
-    'iAs~T+-pjsE?FF!mz-PkV24?LcRO=Syrd--`p_{YE~w6;mmv~|#PCmz3H9(fCwJs@{lRwB*LigW55&FIeOR-67T*Nu=00R4jpOw<'
-    'Zt$-#`3(`qqO~}Wqs~G!Qs6z*U#80KG*bb=N@wvW_tfiz5W2T8D-dLjzDjsr9(bA#bx(R<|80O;!eHX%ECVv*NPq#@OVN3O*J`P9'
-    '>ewj{C_4&{zlw?g+2)RtO5zX~GBI7&JjSfcJRyGG-H3^I$-(1iZ#IG9M{F7<MdMB>8B3XDAskKqL>+93qhCAU!p>9Gnb5qXP~?~n'
-    'l_Z4nR%u}0(1LYTGbH$>6ts?is^15dR%8Q+N=l0gl85PN5Lwp;G!WkVt9g8o<uKN&AzBC(nIc(;=;bqKNRC#|kKQhlW-8d4!!668'
-    'ZJ|dsA&je@OGq&c(!*LfTZ7ok-(nsp0)X~;he9A#$Dhb$*KOL64Q~&T@OR?V6V`<9iB|(t^1)ER?j`vTSa<~Z^4)vj+^Tlk|J)>R'
-    ';#SCj{nwu9TetmJ<e&8i5ONy?zi7P@zvlR8zXe}yW;vU)ZWM&1^nR(x9GZ5;?|f1RD#2$`%qd?2XC_)7>7vXl5|J&qFn$F1g8#kx'
-    '?P?e1!otbn&Xg&mJT{Vj>_dM(@i@x>uKGN|y2f%3kPWe?sW7z@2#0xRtaJ<CsU{0ekRm8Htalu{Sd)FlOEd0a;N3{f?MPA-4o8ZL'
-    '*{LeAF-{#7|8}5|(7ow#&}j0EWc;b&EZ4Z>jYXy8#Vt~@w<g}vMs5-82HfDftmcvSkYkf|`4$E1S^6FnOF@GH%G_t93$$#gzakTa'
-    'KU#4X(`w08uPyi3*QP?B-{J(k8(q);l1Wd&c4}98=1asvH|H+gV~2b@^bV!%rnJ?xk=ZjTG&g^v?&q8oTwuQJ0(hx(m~LTZX(yJ@'
-    'WEzBW^Q*(><KO+KxeNsHlltE=NnXs+(RcYH#b%78%muhMPpYdVl3Qte;D;7C_}?YVgXEoV)UGt{02~fv$=|Zq&tBy^ZkIbNZV#l9'
-    '3tuEHvn`{>L-?U+SGn={jooxT3odQ*^rf>}OSeK@t%?V|FJ{4&HdvyWW&Ft!gH(>~m%=+EA_RPIyfe)-48mG`=!YX>I_++t7QG~?'
-    'e7Ad))?=%~KSpp5Q>YwSHkoWGDN)I-uB*DWiw6p1HMs*CUw*D!3?sS@rRWzGzYp;0mUHL+9~6syI4+q@M@HM}5t~wqSE)cBHE{he'
-    '$4>$#`R}LzpOj&<+V&AQJBXk$T@8+{YifM!jDCD7X2lEVz@DY<xcLwbc?Dx2^vF~;-R84Q$4a5~zW-2YagcV4zS7PHTht&Qs4QL+'
-    '>&<n0WR?IpZ#_SP9mJi#x8W?*QdN-S%53#UtcCj!V#k3}b-ULI5OHOHBfOmDuHm-kxK~~v;WQ0-QQX*&B-9<ZnAdv4v6kIu-Sp%`'
-    '&}i86ef7a;ezb{<B{xi?-H=R<Fr$xWxtTeZ90GJXLAH(%jN-2Z^^)U@*W}frL&_RvPB5)KaT$jutmPW)x*Xop*PD*`Tm{R>mqNIl'
-    '8l_p~H4T&H6(?5IcAKTstD&O(?W64h`8h<;j~vc$lEX`-q`2?=wpa)WIX{iSE3v48DXRp`q!tpXzT%CRDYr-5!t<N0b7^qShXn?n'
-    '`Q|bdF=hZ@e#ZXgTpgHr^gEl^W%aRYyA{JJU?J4C{+bgvLx78y(KiCnL_%TY9Pfb5TtbSzbjsVnaln}Bl<hj`1=g{s-zAb2p#fy)'
-    '?gIY%o}|sTbGJb+{EaOKG}KFmNJgOFZH1-~rE!ucP1;`B@kf!|l~tM7etM4B{Gt}mmv)xc59+tS+`=%@qy@<HxpdRd@!H`4_7jbx'
-    'N9Cpc>+!M8)fDfsTj-zje5lK<5z#d_j<&&FXG(wJ-fM@ZiTquoyD5`AL3a4#XWZ3tB6Gbi+EfkulW%g;KQGo3x7h~iE3T1x<k>0H'
-    'Ht=HSq139tHpvP(mGTzMLf-Bn%63~tyw0+2@3|X;Y^u9(T^Y1>?^}V+?dI@G8AhtZ<qL+BxGVfQKF=B>6?z6i0p_UTFMKuPo`Thn'
-    'f?f>K)@d+`_bbwy`YMlT#4iaqURDMNmqxn^kUAB{51-)B#{}&wseZ|_YAB5JTwZAcl&w486(H&CArd_Rkmc8|!9k_}WuwOa6QA`$'
-    'sfr_fG2)3EF9udB>N+b|-j^!eN{4&?mKd05dTva<a1}<M;atf8)iRFSipEZ*2k+#u(b>Inhc?`X8Zut?cb{PPi9+y<#l?qI`=5JY'
-    'V<p2j3nF#5ZR7U0byYDRR3<)ICq3XN(Q$2yh==jebO7aw+T%ZJ_}I6~uu3d%9+X$ah~q5?>3H+PB<2KYXsOBm?;B_0x;>@g2Z{Vo'
-    '^1J4$3a5W*ZUy-tJ&#Ck5#sZLKM>sh4HqdFD*n@&6yw~xAgQTN=qLz7wOYpM0Dyi}$k-vxXZ~hKFZ1PevZ}-zAIvW=<YqIQv~7p9'
-    '^?+k*c~6?VL6}NhUdtzed*d0=I@lkn5?-6x9a_sq^KLJ1nRnIan$JAiH0qCbA-f+y4j&m2ntNax|HZ2?Zc4|yn%7#@eZ)i9%{G#9'
-    'uTFtgA~wVxK<359p`&J^5^OO37O--MTIe$1%5U-HW3NY7L1WZ<Q5s-VCh053!buANOinQS3;$C6DxDI1>R8Th+(LLBaxh}djk$=x'
-    'M{4PLi;}tH_F4<~BaA#fkR(4cHvGKRhGlAToKga&S4ZX36Rr8f5F4VCZrS*=5DI*ftxW5nWAU%>0iU!_Lcw-&V#Kjs`EmTplKL$>'
-    'tO}Jeu==wk=dvhi6>0Np2MwG*=_k%p2S$)w2%W~wzCR3Tttp-%@Z?0pZFKYNAv(&)x5I~Ho^tZ+@5HRNvB<rv-g3fZP3Iz@XLZ~m'
-    '!vc-Kz#&IDYcX(Hq5tN^?{5fBIQvPCrsDV3#-t-Mz4LILXaV&y8e=Wa>^tDr7?v2ehFc>_J^YU^8qO*26C-@P4$Tz8#c!8v+A*;s'
-    '*VGI;{E`X9i9L_7rE*$e=cg@c)UQ)a6MN~`C&8%wzh4fts8XWgKK{xJw*wpuXivcsMXiH2$O>%ve>xj%qEfd!YoEOx@)T;qXhPuS'
-    'm*SYjU|;XtGI_t0MgLC>r*e$?L*Kw`C}~-8t|NRrYFsW-jt_CCJKKs+A`n1X4!W&+YukWK?4%*e{`2(goAX%@GELDo`5TOpoH$<c'
-    'wVwaiVxE_JR5uiC%0^e0Ej8^iT)^hN0B2i>+8K5!8@Qtp6E`MjTrAz7?v4Z|&rBa^GiJ=+fU2G!m!|z&DfP!u0x$N{;sO(jrKbZo'
-    'dFAfPZ)65i?hVhw>gv!7|H{4zmX!&4c{LSK4U>(}#2aVMx;+Mw#bWj4zi6EQFFrF14f4u1KV4X+f;ns|)L@}sP`ZMr6V47CJW>Y5'
-    '2Z{iLbu?S0l35hkUu6VTrG5xfTWRB1EM9|)e!Sn~I1Sv*+igmJ8?OV&5>y7fIX~NEs%nWrqJkMV=$QuAZp8oTWvb(-^C#L<;THLa'
-    '8*K9qTyd=|Bm&gK4z6oQ-(=LlP*!fuQ6g$=+6jXM(ePulm8DV#9O<<k^F<$}Ftj=vOjZ4jM*=l~=$U<2g}w}whp!DNLU9jItLE{o'
-    'y-Hw5+_VT#uYO-Tpn+=zXo-z6nIAYM8A$Fvta#5ye9l!hoJ5Q@2Z*4#f6wB1(f9g4M2y;NHa$ZDkh~|uzeuOS>qg<_KTPmZKue*f'
-    'hAbj~wSz)szh>xkydILXnHl3u_ICk|N2T7N8KJ@uHtQcGCFpmtu`MO(3{#)@l8*3XG^@qmz7h<wG9E!t3Hl5~a#lohhAvUP1_=5e'
-    'z*kc1hrGitVeFqn8kV0trKcsmGSJFd?G6DT%Ai^4Qc8jlAY&w$!fH(*k;-dZHXXqg^P3f{)j4(qy@WFGxbp-hF!kc)bh+rcNK)Zv'
-    'ddo2xaO1?EIta3ZF29i?Ix=~3ReZ1lHrWHUvKL|WDO+!BuC3tLxV==jvng|o9&Y*BNKhd;F~yZq`+4-DBN5@8hvtqU<N8PNf6)t%'
-    '<PL*h-k&j%p2JslPOT=boSF;US@W@vUr(OY4pb+)+P5PU?C_zYBozvhd%d*j+vALUfY@&o(miM!V^;hfiP6|mspBMJ8qa1*RHvX?'
-    'xXbTeFt_l#u10Mr+yZ8kUIR9UGVC#C#wx57@oN|5^RzIdc*cs@8w|>;X%VI`U|LmnyG-Of`A-<)?U0{%K%6Bx0$eSJQ~~Zs4WOl;'
-    '20K3Ol5cPiq5UqC9_q(VyqTa1H9#Dw)!a?t71?%6?hMkZu(c7;N6=oQ$NH<s(rg>2_~Z2jW+cQ(HOyX(Y2`sZS`x~Qi2nb{c+*v2'
-    'zJuFOuPPO7Ib<~-yqr#1ZQfMC?!PyzL3YnA2ca~<xyj2C?q?t5*rwPR6aCl=)y=8@4`Q)bd%3nMQv(5oKl-{}NJJEMM?3#n>=m?a'
-    '7!rw4qwk+SU@$WG>M{BR-O<%_`g}J@s?6na1c(6zL1Ywd<`DaJ!EBuT2}@1L;-f`JP`z@z@GO4in#=!zvPk?ZrTbidPj-2bAT`Mq'
-    'FoFjjUIj&po%;q;<Kl!`*Y{_@6fW%_ufau5{}5&+dCZZkOEH-PrDJZhGA3$jmk4Bzmb{j6FLOOFjcB0epxTX6(PX?hi>A}PjV)5~'
-    '_l|$B=d;PAJVFfGB#7`f{-%`_K2&N7%7&u+QizqoCMlPDkonIvg}rB>smccZbdv{Iqdt6rrV;}MljJM<pEhfw*Aq~)y|A1z;T&(J'
-    '+B(CNL1Zrfg^GoE-1s3D`anJjETGa4Ae%p0+_9zYTsOS|y)Z}^Tl)uEOV!GL(nTX6_85C5VDy9Iz#hEzbM`2+$(rfFW?(j5<&O0Z'
-    '4>~7OEko2xPkl&?*|%%4<%p=x`9)YeiN}<B4dKY&We_QB%dG~SM%jK^uvu$QEX^>VtW8VlZajMm^AO=06^aLsI%8d4!}$YFV#Eq5'
-    '#NgA}3B?j_va;C?|D{zcCwdt~7JuTI2+OfX#M-B?Igv7Y^r*()1Qwm;Xw~Dn?9F4-4~Fu^_t8tNY{tRx&UKCROa7T1Bv?83F%o`Z'
-    'A7wfGCHSmSJQkwjRs?2cC)J38U&|&BsECL|AWc>9hwt*gFXlA{w8qEv+&tPyqNhIWc@~kc4r<eQ&$a?3Ye0qWt$&7N17zTMhk|Ox'
-    '^4kjHfmS#Om?Fna;U#9`Q(Wp79QOBC`96lacvo#4JRcGBG7{(QuQE(AF%rF?oOT5%J-s}*MdbQ5wj21GChHVr{NnpV+EWEa&V3>z'
-    'C7F+jZbT%h^37M-ht&>yJFecFpj@(>sseTGjo~O_A&wz`aV=I8?Q!JN8|4I4h+r(C$!1rB$@y0koTiNcDOA2PRn-%@`NHNGO2&)t'
-    'Mg{Ei!87_v+r$so>#gPsuHW<%ANTL@OH_{Aa(?+@LSXbq6hg6mb2&VX;A11~{z)vZtu#A~jY7}T-9WtHEO=kHrM4MSmGz@F$YEq*'
-    'o_WRFOgOe}WBuM0D4{QLvFvD*171w7ibWz(%cc~KS^A9+P0lGMV2klaz7nuU$v~v0D12gaa~CNFV~2r5>>gJ(*RFfz(p=6C#BgzJ'
-    '9$iu7RP#Ly>$c&mK2zh-J<EQ=NF3w%jGz+*A=h2sFCS6@d$K=LX-ejsgGCf`<tgH7iG9M!`X6vPZf*$53)zRaVjVyS7raTE0le#1'
-    'UOxLv&r%%ED(^$N{YY0imu6$RIX_`(^{dy_KYOviTP7!JDjXQ=KiBBlasE^D2~I!;EYEskqi)7~DrYlE^^V57FVrUjp5p(ot#)`?'
-    'e<CGz{Mv7JjYz<dRM)3=jlOL?X1;iueA6*~a72L@&|dt^YxXS-36+>#D{iYv4cPgB93<h2UN_-zaJH+|-owH*yYo3ZXv~!%uX_oA'
-    'f^^tB-W~jIj6RLWs8mJi5%Xe-DFbM5*t+re@Wy@KxK;;!9%3l+p@DOBy?Oavh`Ux5igL|r{lzfcG*q_pnj~TPpDEPG%2#}f=Tfa)'
-    'I*PeY6yvNwUyP7@+#y7JPty2vqtXuMS4R_+QzD~U%xivO2e8O;lt$fCl4Z$WdC*@UN^0vnTzI=Ox>Uoz+gZG9l_qbNW7fJhU*lN='
-    'F#QJqtdt{w<^P@f>2Rr82FO}=H*eiTt7`=V!yqQexJGXHbuOfi%)HZyaJ?heCh{Rke2Bp!5HU(P(K%>&$dw@NMc_n)wvzQ@0M5zt'
-    '9&+zZMkvdqpE$`O-dLkX%cOvQn+Le<zExi`<8@`Ui$9ZPX~A09y9qBvRF=!XM(0fN9BmliQ+?LfXQ#^FN|pVCO7bep{N^o1iWeuO'
-    '-w=ZIHR9*da+3~*oSm?rJcTE-)8A5jm=D^7;4rSWmYrb|UZ<gZV5MieSQ9+GTC+N<(vqKo$ARB0bjeL57~Z%4r&oH#Ldel1a_Rjm'
-    '&T4GF-UXXFm$C$r8Z0qoGo4*SHRbN_IjYa<EiGQ3i=cD7Q|Bl6{pLs&d#f_MQz^#W)(cJHWVC9g8sfXEw{W2Vse@*ARm11d#^CI6'
-    '>-&{9rkBpL-h2~!I$NzzN6lLOmwK!>QHzzNl=9o@_}rhsbs@tRc_g$%Ar&YLy@s8*$H@Ytamz_#K(ES2Tow3nklFEb5P1<La|b%A'
-    '3~zG-i0|B+xzAR~3&YXN7Fj!$s2)c+hWu=`rVy;<_67w*mK#~iNM`CA(x7@iU!w*vQHw_i_L>;$+AYxf;-*Tsr#A`;OP2(zMWhP^'
-    'Iy?UE8dY*NvE$`y25pR!F|B|3!DT5e76thELu3r-BideiczfZJ>;o*e-Wj=iXSz#8#*A7?y~1g=N<|4JC{5-TE*1y(iThlQHw62h'
-    'AR}RIZ&#AmCD_5M&}>C0mJ|*9Ws{et5{`~&rMjP|gg$47;QR}%Y;W<A<LpmRwfc+0%8AFzs_YC7rb0a}JMIXAsAB}S*(HME#D}qD'
-    '5d5W6Kd6j~PgEUaF=`$4<ufFp>Bn<57H~D-IkQwyf5shZaJyj{bk&^r6VP6gtKRgYr0m|{YtTz&eT(R~r}Qv{C<a5OROlri26&J|'
-    'Zm1phiHyR@eAYjd<A<QF=6#*e_#n)Hq7+lnKtRDMui>H+J;M)wt(UmrK(GgZIM8&&jSmI49poK$_>*MZp`TEk6MC$^QJuQI1OjLr'
-    'tmMXNN-T-W5o1BkTRPM*OAUx2I>|Q+MN#O45;CDYF+;nr@#tEPyH;F(4%7(U`tgkrmpwama>^O**gGm0!~e=BIcpMZ5}bnU?F4`8'
-    'n?$!dX)=GMo=C^EJ&;Lyhd!hRl}cJj00h%y{-HWM&A|>vyHu*|*eE0dt685d&g>7BpxUj(=kT#|1y!l9gi=}tRrGZyG?)xzQK<T!'
-    'O>gMMhB$Q2Z%4S3s6}nP4)be7JONAKjf3m%Bnpg&9b7@tAk)r;@-D=ISTdrJ!MOoK*B0EEA7<=p$Wxz(d6)CT<l?rG+)4c6&S9Tf'
-    'ZW~n+bmrYKhr^m8nyar!?z0OKBT-;%V>ANh0Z6?GY1vPzH@Od|By#o3=cDiL<df>dSi&Titmrd|36BR7L2rWPT`F$@$1=+TJBe?s'
-    '$0*5O>DXu9fQsWQULca~4g8r!&_xswRT(8%{Rs8!$2mo)t<tf+8uAbj83sPaRlD|&t|DNq#{)PRr>9Q5OI5?a%3)9?DMbJ`=sgh3'
-    '+tqP(0-YaHSxecDpXIsLNLtPB=bBAV0r^DhU}mH;Mj&hK<yBSYbxuWxbM89?7W&Yol7{nDa-VlWf##FNu(TZNZzcFh!bA4k)5>JT'
-    'axAHazD-0J3;WDWQ&ibO;#7XWW-%{rVGf*y652d53tK=sgKfSMdZ&%48rDQ#H8M3wBm4{O`Ki{oY+;qh7gH_cq@St0bz5k4KicRT'
-    'd}f(q0SA7bmQ@rLIp)%_`&L1I5KYGgzcztLC0$+__0v#tCm>J%E6FFO|G=V7g?@t*{HnAN?&>s=shIbLqg_lqUk47ZNa#ChH7r&k'
-    's{*5m)v$+HT?e(8UBla@UvNugS65PT>!4eNHlGJOrThurCMRJCZ(^fWa|fx7R6Fv8!iXhJ3oNX$dKe2*mdw+tq-OyN5DZj-Bfop~'
-    ')<D%buGHVsuK(VkNxAvj=Sr(DF8JS?wEhlh!;zw%P-riDkhXvD536mWzP!=X^r3uUwvR5++@8YjBMtOHiF*7uc1j%_-T7xGC*S)s'
-    'Zl@p({N}2vTS{%sx}__qV3gq5CnqER14rS;<JOD$NXb+tDMU?49vv$SY5|)NA)-TFI1lR$iI+e@%L3KQ6R8^}w6B(7s0E01yAh4w'
-    '^C2<)rh-dCj|K8G)h1?dZF|T7WXLpT9Qj2Q7Z?Y}qM%0^WN5Octy2XDeAzpWoG_bZ7uY_rrcVIi3XZED+n)OO)mq=QOSAKxoLpTk'
-    'aTDS`Wu5L!(BUUv)4wH7K1#-Z1q4v>2rP^7&pjqX`XjKQuvNIxdz}}L8QdN8rvG}e9Xei>8k*kr6E$Lst3K0)qHaMyh*uk29b9RE'
-    '0MO-H07S^tC$cskj|}8H+}=gEMHn<N>VZDt)l<pG!Wb=^PsmqIpw@>Z*2#*x8A`(XJymeKqCqjjTkfdU=OiYGcvvwYqxNIHG`h<T'
-    'IC>}0T;7L!oM%=`bC-6~xz-vN+4lk?SfLl?cT!ZuN_-qOlkFuQqKjU~_623qx1w{ywy}(+^Yp0UAc60}53ygxySN&jGbb3c&A|$1'
-    '4aGjFp?UKP0cqQu;$<^fJ^7+SYSTp0;C2sLGG$n8bnWul-#8-yMWv}w!Xamw!Vn&A)jL*}eeMB8wI#gIe#`BXiD@ZLZ;kn?w|=s+'
-    'YVA=`gnW3U*H1-+0NVoGn=~G$#I)SmLt&{0>)wPw%dY~z&kQk98}o&M%TeD^fNG6x5?i0q+15rQreNw#>`i1+LoL6Y+J9+cs1<et'
-    'y~<LzHs0KarLg-Lj@>kK{06S`*F#-ZZ*q56NE9^i-p+%_=2q6FdEgs9YcNXOd-WItHE0}|4mLRzgX0QyJ1@$F)R=nF?gAKr=4=*|'
-    'FR+BrbO^gP!hK<&&wyd#Cem|5Bw}4*Se!Evmv%Oq43qSQlD;l{^$Rn7Ls3+ujG3=KFhB2pK|nndlU6O5)a;z*nf#+?Jc|))ivsnE'
-    'Q==xe89L`ovs~&+N;7N=dxV?mUboc`Udt*=z-3X>2#gPv^(p6V0F>agElp3d3y2eKrnzWcDH*DSQ-umS@*wolwZ<tLKs$JK!O)CH'
-    'EQlhZ-_(U5h!Arr_L#{I7II`$CFki&y*aQkn8Ua!SjDSEn!P$}{_-Q4t*f_=+1s1I3>B|amIzxCowrQhq8;Bvq`V1-kLA3cr|1<Z'
-    '9JmV%dX!3$G)ewVwxXDAjoXPYG8zd=@ROE$=?+BXGTA&DO0|pXjH!_jz(QKUa)zsbO0{R|ZpTr>@>G23l{O9Mo3>P9hA=nIGpb7@'
-    '!maG&osw-*3^!(l=iq4|Mj=sIf?s)_F|R2GUIgLLFrmVPdShb*i}Udbr4|RjI#3se%%93)wcz>-#d;6zZ+-pc*m0wvnd=mNaFsC}'
-    'k*XXqSYcEm>V$Ey+O{_bwO5kP@ZrN^A{M7EdW0!W|8C`AiK&URQKBtMX8zZv)<Ca}>J*0$c`Ym~14ZXml9TJUa^+OU&<Q+B-t5qa'
-    '%ns&;bLEOxgxz9$_ODNRkkE{*CjQg+)1d+}UIi!(Yp3>*H!lJKaBu3f1SV`xS%G%y14e^Nxlg96(qRhjY*;I>%n0hhc41Ebs?`IU'
-    'U>g`o8MeG@Fl?;wS*m_$`Bua|V=$5%%bl=qh(nl03Fet3lQu}pC@J+;=9>DT1^4moum&N2%kQ9amDD+fW{!scKzhi+X9j$f89`ec'
-    'kyFX?AS`-YoDC)+3tZ}?GoAm7F%R$x%I}<_YZNnjXpa%O5Z8l-xS6oi?+3cQRV9sE<D>uMlAp$0)aE;(4(2k#DQjd6Cn_6mQrs<i'
-    'szxsA6JmC}(XYNct7_`~CeFsdYY_DQlb`HL3Qj#0h3H5)dH-*;r@AP3JsLE;6i2d|n(m@&)PEzGqdz+#8Pj@${I_huBP9DPAC~x>'
-    'XFsQ`LMufBmNW1JmUY(kWQS6qf&En%++fJE5@3)+w=&Ik6<n0$WHdzvmrDsrNE+I1et&e0s3lM4G^NAIzmJ~?@wh^n#M10aw~feE'
-    'BsF$^kKEY!viRe1V?)YZMpQ4q9b<I?#rk?}>fbidlo^IdWab-N|1;ZjdYNFs@(Bk2mZgMJm=DJTG<-CLDo5x#{9%0j&c$0*;`0c2'
-    'eXt{nnt}c{U_}5T4u&1BlpnsXW9J+zlu^^jVVn5iDL-%ykFDWiLo=1jGk4*iqk!jT6NX*C)vCfX<!$y^r+l5@CNa~Yhng~PDCg{g'
-    'zk`iB5Hn<a{3D%<&N)j-M77YH{=JQ@pIjN$vl)&J<qN?FuxD22Yj8}*Y5(aMkY(k%`ig6E^%(!Cj(}OzK$s5O9!d!&jX4qe0B%31'
-    '=+VR67l9vynmG_6sd9(+8T*sN?C%{*WdfIPmreV@lf$Qa?|Ag(WvYs~%y=>=e7oQH0)4geb&uX<uf%NG7tJM^Tf{-+jWDwElLzO5'
-    'rh@9DD6NWFW$Rvw!vgem??G6U!RWPnKr2`*skS=?W1ElHujO=Zm9duYsO<xT-<J<@it(Bk%**ChyOsh>l~^TQECz3k%gd00z_O<Y'
-    'b$nasu64JG49`=TYDAVnVlQLViDtm(P+=`A3h?o~m=@%`|CKQpK5FnRD#?(1Ua{gidco}9?}z5N=@pO=kbQWK^5<$0L_E5rJ&YjA'
-    '!vE(0rCL*Ktwqx`s2<BuiXmkX4*(3prPR`w8&HaOCP-{p`NL9w_uaD*nNzQ<7!7bEi@-D<E<dzz7a#96j1FA+ULPYNM80t-R(ba-'
-    '#e5Pq)krvg*s|33uw1dUO4SV%6FRZ!f*ryT*DMFq8AvJzEyrEzQeE975=W708s<eWoJbz5HqcZtB+OvT{&(HmCy4>)3T>*p8^DzB'
-    'buIk;4Vzl1B<mg_9Vut5@9`rQdoDfx{<DpW{oILNvwFwpZeKwA-t)D%25LYk)je>U8j>$HmP>~w;`)3%xfgwScC_M>a+WtFf(PO#'
-    'VJB!~T4-Jf6l~OncLq+X@z(7yy_wVi1N&%n-GRRJOfLCeVI4_Af1+X^?Va0Hndxq)b+4U+u9US3KVo(8AhB$(c6me`?_$w1gI&NL'
-    'yP1qn<w~YY4NWC35Yi1;RnpTOalv}+hVQ-iHvkye_w&u<$f!I_yv1dMyamW_;nl~Dn!!mj{gFnp8#z_p#n!ud^9lu3h|*F_M>}^V'
-    'F@XgUX5%UH#+rM$fufz{`(xkCE@ySBl73CrtuUXwsWL5C1{1WEX101I5OA6qH0IE3JK`eppH&+LHK;aEhx7smk0X7t@vlb=`;V(T'
-    '(J}Z~ngTP^r|LrSF#tU=tgRY_nB4oo<|x9@oxs==5DPKNz|S_2H*L92m-K&qnG=RFnJEg}QF+1a@?7pc{vE=9xwxne{?0fc_0sW7'
-    ';my^6-rnW-oO5Y(QY-kdH3mDipDK~|bso5bJLniskNLYjP2W9|$)Q*JrB-Dr_x~TzTMRKc4@e7*kjgzhuQr<VQXUG@hR!{Mn(jf7'
-    '<n<9U0?-6Nrm)oqQDw(@(%fdfenF?9+$Y9_pp&*QR@H{4V#(l<nQ7XxN2=(u_i+7iGEUG#r$4=7!l#6n5%a2zqtHU`!U7W$c<^m$'
-    'U~U^<M!#dOY3H%r4U8hm(grT)H)B{54TBvjlnEi4RSpMHqOLgkmCbVW6?424P~S99K4+Sj#Joy%V2%QmH(|mK{;<wx^lBdMo}6Ql'
-    '9wzN6l4nfDKnpBws7FUN{2^ibw<rsJB80y=B0USi%A?=I9~F<K`|mbTb0H|NaLF-+3ncUyF$YiNC_u$#V*MUu(UE}54z{MLPPR~>'
-    'Cm5{(8rdhZN6hIb(Mr{c!u%-)4n=wrYaaIl3l6=#0o^5l%t7ds)S~9ENNoM`iX+@iw$i&Sd4K9Jm0-zq90Gf|!ywZL>BzK~<*s(>'
-    'fl*2PGmbB*$C&+ncoWF4ZUlrJbgj>clOeym$S)(*ne}-j<s4n3Y1N7nRss)FS5bK5O^8x$teTwMnO$7iJ@TLDz-}6nX5k(pH!VCE'
-    'tItdWI*_}(NV^$}@GVAI_}nU+HAH{@mb7-$=!PSM8m$;L^V?pm!f!X(DV(L1U?r?uT5GWQp7rzKoWhMx(!i}wtD;=c^?hT2{VZ_a'
-    'lOp(jnE7X&Ovk_whV?U%$v_Y3CmMAqWP^^&wK3jgRwVZ2u2-aU+bqc67cn-?SGHQ%-(y!me2{Zj1%*8Owd$d8(xl={e5hxMRc1i='
-    'BUaOUZgMd7#DW0F!KY1!L18t09yew}M$*xs4wRsihwZAqsp@15;R?MJLReZ_#|8FDS)^*)oGJSw81LpK%P;g28#6r{(iCT7)lghp'
-    'acF=2ymTq5u});r&*uyt*7;^tyM!Jg@^u`?_qssob7of;Vi1j}*Q7=`qJCpOmWFZV&elrUYN~KD$(}BUyWjqd&I~nZ1@D)>UmN6a'
-    'rR%g!2Wiu&K8*#-@TFtL+k}v$f})K!mi+-#1oS7`VKPsQuhxS%12rC!l-$sSWkWq#K@F@NLL&aAwM#y`t5LBU@FQ`tIs&5zAoZi<'
-    'Jycd^03bF)a5A!a`~?YE@Lz)7wsj+JOGuA#>|J+6L3H6N0O4@pMUG~Fl|tnH?^+<%V&Q00!0B$S9>ded9c-iE-wXIzI*#~OZy1C~'
-    'jBjHjC>be_MA)<D1s@TH!LkvT6oYZGIdZ#!!n5dwz|ftNv^N2*Mr~*mkJ(&X1OH@%cb!>A4^*>S6N|Mg%4(eXc#3*f<&>Qn{2=m<'
-    'xiG-fa~MZp556^Uyj+m>M1Iots+g3#U1Fh^x!WPZ0}E)kv_-KNMM=4ZBLQ1%K53JCJgF*XK9@9_)fmLndzkt7p^$kTr@sL+4XjD<'
-    'TgVg~So-e_jaJgZ^}_sd&YQ^z3iBAi%AtV9s4-VM2`UP_m^?nGHKQ}VF}_Eyu$_swiwQ4a&YnoL1cY^nr<!8jAHlQwxUiy}IQLHh'
-    'ZFree@Yc}GU~qsXcy$$v93Bw>G@!06zTuvQ5GtXZ$35n60Zq!ZJ=%m~+%N@uMQ%;RV!r(qFL+kt7vnadMA-u#Pwqx@^=5Sq{h6*I'
-    'K669J0kZpvQfG@mPE=YS-%@mlL&__X*y&lk2Fsw?b{A9w-kSf+2MMv0yOU-H+c%vDQ(O~$46j&rpMNx$(7199OdAcK4_q<k002vl'
-    '*rc|u?<JuCc2P6He3;vRap3o7efNKY75$P@0|VoU9ezWo3c1b)9{(we@P!Tdir{EA0Zyzx={+Id6IVcSKzgq$LyP!o(G>3Kdb1Ji'
-    'O07ex-at)iq#_4oVL$6+5FNvTQ?{TDW{}yFfSD}D`1H|o_j6?(F0n6cE6krXh3uRqs~gw**k+WTZ=UHI@m+edH)0XF{|2WK>U(W3'
-    'HYdMo?i;o=z1A$M<K`FJ<l^4k+7qcVJdlw%55dT1{AtNh`D(E+3$b~HGaOTBWGMJ%jpx9MJ!d(I6T(KL{;rW|xJF#o^T`Ey+$sv?'
-    'Fclhstd$;rl=!T~Gp!DHOQXGSZieK^qynH83X5~6Ym)EaSk1WZH%c2^=oFbLJi-tJY#8J&be^K+C&I(7?)$)m$L|ff=^ix?@L+F$'
-    'QWrcpyr77$(oRs_C{%Jr%cb+)KGrOJQq9>AI|e}<BIcJ6%+kU+N!qozcU6=TbZEu}j~G5WjIQNMGYGgS7l%QIxX72Tx2+BHulX;g'
-    'UG2=kA>1_Qf!}Iu_-gS@TBIR?sTLtTo=>8t%WY)|+@+4@p3H>DA)wH>8uWlme|vm#y050?#z%1vVH6xXRl*{|A+a^pvH2mSny==8'
-    ';{8@z;kn}o={`}7wPfyAWOP$u3z~fq5!VCd_JDE=3V9yzh6s}TG{ztdUK*Z$eBC*x97ufac2!s@SNQSHVnG27D91a&!c7Z_MUwA;'
-    'Pjs5DGLO4>-GTIB$LD#c9*J?T_ne7Uu&HD8Pq`syO^5v4m?N_wgMy&t;Y7k>7<OxR@DXf1E7m`fSO?#mWQ96W%oD6WA05>Fy5fG1'
-    '^a&cOQgUK)_js@~0bJ4leS>CM_q-df&nvmIy)qgy)jga8H6dq3!DuDu^;W%_u$LPhv0x%teww&jXv9!Xhx~<N-T*f_Jt)Bn23lJA'
-    'p}cR774eYekDA|OjfA1B{KBYX6u~Unlf6sg=yu*aNuFYhe<%B<+tJ3ht?BX6bg^=V@{4&#%IgOl)GKM<UP3j7_ONtQ1nJ&l`~P4m'
-    'x44lmO1}Hvkk=66tt4c4Jy?KQde`~WlwirI-&q^21#%sakVQpj(81=?m{;`_0s-j8T81HaZV4+#oH!dd!6-dlDt6TA&EZO2^Vcv5'
-    'ki5$BC^f=9C1vd0o$_VHmAJs|)oP5T*qF_a;|D7!R2lcn`1Sq&3fSA&VxU>dG<!|A2x8!2gS?Dya=>g~B^!06u&RFHDtSskRd=rH'
-    '6exw)cLv(!a&hmbbD67sQ;&R0?hX(l2%ZUvi$sLZaN2w9Os|<5i<!DXHLdAS7A+9W${P=0V3`2AHmzRhI&NH-j}-85Um-aGDs+%T'
-    'kxtsCv5B}Ba^*>o_eJb*AUffoF79^^`qDynhiJTv<9JdOg}BP2w^|mL&hPG_{>UhDaq1EQEV2OP8~uQ$v_h(whCZz_h!H+ws>;PG'
-    '!@de=q-w_$t2Z<>%BuoL=u2`kZ5|B-h{_JNbu5V@f5jDe0Q%aAQ1o}X2qe6Ttz#lB)TYF*bX2d;$v$PE%k%;V+FL(8QROi5<XNbo'
-    'ZSC}jGT%L_7Q3PYup$+~T9&T<99GO48It@YZN*1Hpc>SWKurNU#y&uEXrzzay~3gjbTiZMZc1=U<os0T@#cZk&LCWwgQ^3dFb3))'
-    '^m1#ZYGZJxAtQV!PePcLmmpC7+(SNbG-2l5nc$x>-Nn#O`2;~mL~j2lYq(KlctABS%X*#??AAKZeKHfL5FNhz^v2o|wW`YDpAz55'
-    'w$t1Z@VC2RoXxR|IVxSLBjMA=`b2pXXB&cEynbkaZ`a+tR4^ivQlCD)2V3Vy55=dk#ZsA>T}={QG^jJ%#SRMK<fR0R2mZ)eXK~8T'
-    'C^2vph)%Xz7ux{0CM?0>ZZ6-KET__Mj|h=liLe&OWg6T;I#tz3$TsR<B9liT<Y*{i&_uKwWNd$5VF@7%=gv0A?f?#CM~zFVa~2Uy'
-    '<t~#YcOY7ek0+bf#bR3ZZQjvC)M)*I!>7=^iyxzZc+}}x6L^2GFq&H>%xnmRZ~qK)PEj{L**6zBcsbGanWpiACA-`K7aU`qY|QuV'
-    '&pT!45Jd*TC_A~sBLy^`&gnIg_+QDs?H&~OFeU~VV4Xyodb?elq*zHosqs3ZA-Gs77H{^3gf(;Bx&U~C4%z_N0s?J-H8FZ=GI@G6'
-    's4N6>xh9x2?nCsNNYM(PHG%t*ajhagjk{<+1*2#U^!jQ~Ue@;>FgAk>-bW)aQE`4a9fO9$V0I^^_)-4X$|8IBEYk@icvZriJ0P_d'
-    'B<*c;n0DlG=o*6Qo-#Fog~PSN^(fM!j0}781+)iD;hMUAtA;gE1N1WZY8V9i4CN%{$9=dfFq&qL2jjv2b>HH94MFIjXuk^IOWCfE'
-    '=ww@Qmblmej^=2l2P@=q0cAgj`Y4s={st9)YGhY@7i_o$>YiVZ$=%gs?@REn)9t+}aO#XzEP<<>OJtmEG!5+{AvIg?=2E8C+SE7a'
-    '-#>gg9ZZrLhC`H_J>U8OoU>1CSlIfSH3!(7IifpL>=d?&b}!gb#?Ry0D7j+J`D8n)F4v9r%RQ5RE)%jgCOnb!13*#xm~R0JCmV>#'
-    'YUa#NJAy*bnkQMKx!aV6z@^KnTZ0q@k>A5E^)m7nu>A#R%)0p^^8go=65?Hwr?ctV@UAIiX@N%PdHbk#Tj`3AL9@<lMN7PV<WtR3'
-    'J!=mg_(H;x;u1*+-bNNCz5Uf*^D4i~@rNd({@e@`Y0zE6EiS9W$&v|aX_#DRSrC5xS??`1S^PZClBH73NET%2_;PR)3=6=?qIyc<'
-    '%LMLK*1gqPdA})>@}6QTZh1H%K|#pV<UZ>xikUj@v|yt&lS)ckyc4-p%`7{wu*6qjNSlgVV=)0QZPwn@W-@#P=p(=@eTEV+6ySxL'
-    ';Z55vt8ot#@LW}qKd1zLj)kv-iyk=-*HkM!n@Gh4ene77=vgVKjY#<_g<e{b9*1HL&otM+;Nv&MRMhTsWHDy7J&+HeXAkC&mEF{4'
-    'LKU;T3P6J#jX1-q^cO$8DTa{6d%RHmPjg%ynk*TUn^CYc_gls#DdiesZ+22F8O2dk?L>+7>OF<4XqqJW@l^*&Bs@^~#|7!ZYWjjF'
-    'E1S6dtyq%EG{V0_IYT9m!dwaRe2O+>+(-_w<|{w5pV+NB<916^jZU{UqVJs`)q)F)q}po!4h^?))2mXs-{ATrS$ayy$>5_>5t|5x'
-    '6e~%jY_9p93GLG8ahQ}fjj1!Y`4W5%aPiPobz115w{Ph9WbZO5WDlB|A}_HVdIkaSJeNvMMt5}~ZJoE(J%*y#H<H{iU|i`$C<yYL'
-    ';0Y4Ab=k8aKKP(Nst#C7Sf^JGuK<mr<Abubp7DNV6O0=}BJ4qD`^E<Jqp=Jdn*&pEztGp2`wqledj5_l-cBOl3NJ;&46~A;K<4KN'
-    '>t_#XE1G)6MA7;UH|aViEHSddDDtD+&ZH`>MTF}`3Y1Nn-AK3IzSL|wKIwUAm)AN4gqfpBA2=X7RtIg37znQUvJSH6*Rj3-#?1qR'
-    '7MwFMtbQh~h3L*=cIUNlUnfajY^sjvA+l6!W0dC*oktN(p%OqMY~i5*FGvtHxo<K{2CdZAM=UVS&Qx0diGH;7$VaLVZeqtlKzv&G'
-    'F+!KcCBo^9_qk8tX$wUx>OGM6oPUmLlI0;e)e4Nz={b`lzjb-_GnT>b&-CYn%(^89>E;r4bNo6x+c=G$o-JU-eYD6bo{mU~P53V~'
-    'Zd4EDKWwCx=uV`dvOGYx27p2GHZQx(H!4I<uc7=RPr5uflcIY!8EN2%8dKn}Jtt?ivfI~g)Mo;EHr?-8A-2N5lyP?!`TS^dFx$<T'
-    '!J;UMh616JXAJAFWHef!fUR|O*wdqu5ueoPPbo4|=ywD7G$k@0!2u}4K<!#$;vM$OCl*F-Qt<G#Xcs<mBW1pi!$rf&;PoI$sR(xH'
-    'POB3N*6w_9#%MlTyK{(GlW(4F*aN3kPRUAWSuk$sNo%rhD=={0bfv($HXdGro`ZXlHuBHYhv&>~$lN>$ZxlIM2Z=CXV8W+Q-7RfX'
-    '$t2y0d?!)LmIT+C#uLa9-g$C}s+rkMUK9!SXSQZ8LQ5&bRQ=RWMzo-qX@)gxFUksii8v$>C`6X77N@V<f@Hn>d#Eif%}~0pnQ}AS'
-    '<8arMNR_4i8LE$!8NVsPRykF8;BvWmM@zSyX{;E&NtGCoq7wI?f2hb2>2|(K5o80*SdZoZ<jwG+VQZ<}G)tdl9k5^E?&o*EZe-Cp'
-    '(H>w#p_Xb0eP4MWxI;&rH8BC>Aq%10KKHFMBu{#*xS`o&=Ixu*c69K2manElI5+yLaXgA0@tLNS)2dhAq4jQ<#^}NX_u2n1q}%H)'
-    'ux*JyMRwdW5R!bv1?G}GXl2~pzK)juV`thdUUwcuf?RxAMm}_FZNg$xQ4J>}1rUd4d1hkY<O55o9sI8hA2Zl!towip+-y;7Wqnv8'
-    'T&?FiqbEtk1Ujq0<^a<?FvY}=(upO}@)4i&qqOWd*xfnqpH-wK@jWGnctieD3W4@QA8dhYh3^}@_(dQ6(It_V5lJ>`>vWK)6P6g~'
-    '>odgR^w?^JG}Wi>N2A)z*kU*rO)OdT2LufStDL-{=lwg@nY@8y3Y*j0oi8@PV5eg0W>eOIMz@lf=otSdYbbcDcez2p_qzVbmgui_'
-    '%4b#E`lm{b(sJ_I)u=8uW`SraQak<U_GQxb+Udmg>S!J<!$Q<Df1W+HvIlOr`H3KZTru4s5nu_v7gqH{-Jz*C{EqN~gV=I=EQ1RN'
-    '8rqOq$Jd*rS~H>$o(hSFcWuB4yYb#%ps^>s6Zl#BT{=r1{k*z`t`wb~+0l@Uvb=IG@(J~)IHzT$CAUN5DiM|pv{H&Fe$XME9TYPk'
-    'E0QnYhyg$K=;4S*!%jL(NHQ9I4^j?9QiIla(WGUOL2s<y_D>E6`XX95vLF1tz$B7cHTd_duK-3;ig1dmr?l%03`mHic(b9AC8jIf'
-    'dusWl46$5IeWa%n*A>bc5lQDT`~3pzZAgQE=O1se7uP*X?iQr39`^b}QcgXUiXJvTD_5!XJR|Fm|C;)D6SYrADwp(?!J)z=5Zd^H'
-    'zzsL5R<i5P&=76#S?f&w*-U02Wco%x>bWb$Qg6PA`+n!?%t+jKPrDn_PLz8ZyR*r4hl9fJO4XpqXOiw1;iEPN?N}wYx?Ve7fmUnk'
-    'HuxA;=&a$+6tU}L)|zd`4Y{3M)E2pQ2v?5Lj`bMoRBN}B|D<lHeSzAdj94G9&VG>%$QD&o-_(EUeClxX@w(+)mawC&s_z<5$GVR{'
-    '9LGNFFh+DF>UgW-Fn<h!{31*KkkF?pS2AbqLd(XA!V8cuz()gO{!b`7C!}>url=`x;u5Ty9hiB*^@y5t`JS?mSq@TDa~O;qyh^C`'
-    'kcxj-iJHzro{bBN+jm0nTAl#u({NBOar(6M8oOh1gKJxJGzxA8h-yIv8S^2~nchX;2g_&K>c&BusTI7OfhRg+A;X?*iQ8U`>uM%i'
-    '+jO4h>thN#N02g$)n!c=j*|(~`Jm^?&C;eK$7RVyakBK+Abx15P($*9O(Tu+hB8P7ak`7K!2uz<k`d#{r0v?;TYr6x;X_@)b8LrF'
-    ')2aFBPpDtrQS`<@l;EjlsbqoACiqR=C@8whmrqqs!KKx_*Nj{VD7QvT?37(Z-0DUv!5P>m91FMb@<$cb&Gd-M6z3RYr}G2Umg`I<'
-    'GmnGT%ZSiKRd=lmzv){P>s=3poVlu_AxU%f7kn($J-PoC6Vw=9;QQRm@&*`MbUk(`$~bN3oWzWvLkTrroJ(|9K~YLq`71`~@JqA6'
-    '1NqR)HMurdt(Dps`xQ+-Ob1xfBA#PWWR#dSW(rs`Eb*pIv0@eph^OlR=AXd4jBgrF%x1aP%PB5hOgSAGQwv!ICQ(vkKS7FQHz6K&'
-    '#k6)wkx?3Z-A~IRmnn5GViS-ilX~~prxfXq!<8ijGy&jF{+~NiqS0AuldE5S7|w{WPJdk%W;T*7=l-{i2{?dIv9_XFb%u_P#~~z}'
-    '2qn>=Mkd52M$a$FP3)2*q^2kY*L?RvxeY&r&&Xw7^7}f$Vv=?KoIo53V)VpHWC93j>UuyyUQVzd8Qq7B#uXexLO@*1{f9o7&6xWG'
-    'SZ&2^ECp)GjQI*-FRS%7M+>f8m<u5p5e;p5D>-7$gpL8K@eURj_5|FW2mk5+mOUir2(1hFWbW+$!c)5`*__LN^pv;lk>|;m{-RO4'
-    'g(d+2ZO?M6Nyq-Jp-dQQ24CbKEb?}udPf?pR(<mp&qGtwglZceB-QOX+Of_iS{EXL#TP>P1xn47F6}Njzr!ndz?9xuEgi4{$FmDR'
-    'G{V%59izC1kF>U6&}HPdjIBE{sH6n|R--HGzA&KUhU~A^hXpg?1t`78%q&qo{D3K^sk?cG+qMNL8hqS>?5-P(>FRTtG~zk}G3OLP'
-    '{YbcTb|grc0S1e`w}m~tP4*1*KvvD)s%GlFpk_Kl%MWz=sAG(ZOJ_MPLOLgN7+Ax=J2Rq+2f$=b{z+<kkV)53@ZA&NndGW2qKmdJ'
-    'S$Cm;VY~NHbY4FQz<8%2DM4g9ZzwG@=SJ)2s_#V?vv&-=PHSm(8Hu*KsQqcFEw5qSM-8lM0%(v6vRbac>*m|SMV7^8XJ>YN2bU%('
-    'Z^WQUAUsGE6TfIW&Eo~oLP%S8Z*m`ts?)|PF6?jD^ohyCe-XdpsmSWB<bqW6Hj+I$g30Db&<H5P)ZJ|c%*3&NL1v7%MvxpTS~h#F'
-    'lKVIaDI{iAM;+}L?Aj1$hBv{K(xZwUY}=Y@>58PayM|-}4&8fsJT;siTBv;RH!otwz5{Vs%CA62e;a=fE~1dt3m_V#$J$*&m@%L3'
-    '_}C=81bCehH8hu3QDj$S=>)jQC{er?f=SxU=}ML(x=yPz*4_~^j1Oic@PXhGuJr?UW)2fe+~?+z0K^-VzYZbE%^?daC-d{_$?8N_'
-    'vqGknH61UXEYjeR-|i%f^IL2Tm%B=e0fS?#y0{r$FxApN>KN*uiBZnLE%XIRin)@eDaR=(8HPI31y;y^W;7J$F&)>OOrz_0wx<gF'
-    '8XUzJgmH@6x@=&T;>tsV#>3TRg!J*E;O+%1JNpv+HdMh`6mY%oo;U4FKQ0yRJGZaY63{H!34Yr(-@9niS)IdZAUTR_NG7W?h)I3&'
-    'J5bdU*b_(gO%WJ1KPqYnmz9;gj_Agjjgm@?Sh$oo{v1~XW+54SDY?V63j2`2M4&a!C+s8cJ`d#MrE*L7c5(YXXVzbe1b^k6>jyNC'
-    'HqktEK->Vc0_VZ|f$MR7)Kue`Z8)prgur<Y%xcIAEh)9OX9H<fE;KBe*`#qaZ`{h+(u2PuLCYs~=}5o-#A+)t#_~KXnue(5h3ElW'
-    'k$vE1E27hJ;HTzmZq46=PeB2C9X63IRuOs{16|Z<_2CA)dDTye^k%qq%>9<Z_^<Fr-Qc+!lWv74gY*Qw4U|wZ)ZYT0$LBJyc#GW<'
-    '`HccbaENJINeYG%+_m91-1+D;BjOUkXcq{0AVi8q`6u6#Yo0Y=se$+uuZW{;<K+lDi`X<4w4l!Qz$WfWZRzI61oEnjxkhW2k2}#{'
-    '+N`m?4SruiB-Ab{1wwk^;Byk^rCjxX8%PJN_<hW}i;i*x4As;#g;%%Jh9D@_Y-xr3DAF)7XK6VVRLxz=U#HkRQB6X1-$mm_|BsnU'
-    'PX7bE{+eBk`p#;2*3E-MH0vIiTHQ~nVj)aUlb6b5x_2g4;ZFR%0Mzp#6iJGsWO{Uu>6*jOL+W+~mP`ThS?k6#>|8QH!mix4u*H66'
-    'B4f#_Ja6qdl}>i-PPB$ip$&cvq{(S~P1zEJZ+Mp$PDkp5O>*+>!Ox$-y<hFCpb%wr`2%82`x?KALSpk_6Uh}TG!t6IaoZb_Sx}7#'
-    '+zuoOUhB_*OiqW0eQMg~`HcUUWTR5ekpXR1`cn}(W5E+Ltpp=4WJlafIxjM$Xiz9ywz!f=cYyX^6)Q74<udAXHARiF;@@m!k;i0$'
-    'gj#iL)DnjX%Nzb+?q0J|`w`Y}YL9^tb5=)fHEa%7J(qiIVOi=Mv{o(Ivg{qOZ%W1a=Uy`4ZJXi>KkNZpL3HblCz?02Zb;5p?34L7'
-    'pXINHOwA5JTEJ=F;97PUt2eX;!S8>8bple;)$OQ;^>+yo61nC??!3y&j7R$?<sC#LGm&?aRqNS(pKP3xr{$S{v-0a{N7O#lBn^%e'
-    's>d!F&ciK!ny+5=Tin;~eVf-7P|-S&l2+3^mTzrxzk^jHa_(@=G@BfnJdUZF_%enchK#?qLdaWVxa6#CG88=<Siqq+a-f%tGK*|t'
-    '-<AYx2q+GbvmMSD9vp?*tEid|`@@%oxEswySVdLQ^I|d~jXP8T6k%E%glO+dq1CXxVsus{XFMDJy`CkagaXvmJ}@h#XkpEIID;@!'
-    'ccFZ1{N>9ly($psgO<h8Ih?HmvzT~0E*#bGQaOXuA&k#eCk^&!kGfn;9=sD}Ac4CoFh}NU?7=Snq5~`PNwpNVftVSyR9A1_vY$br'
-    '+iDzw2tn`3`iCMFKb#@?C&deTi}S6hud+dLlP1%-bV*Na5;#8BT}kO&`=`AzFvLBj46VHGB&@GA>TZ<-Cc{y4_hYPE)KW#s9~VoF'
-    '4TA~6Rp@niVCP{GU5%)}!(2(lP_tBt@}buLwKetaVy1Zzx9raT5bg-rSpbE4z`lb`R?nT*bvvJS9J$P<z@D`y(=d*`*x<||T~Ct&'
-    '`AmPpcPpPFA|V;ZcsK16NUEg%Cj2zQrsQVHteQ-<5y-*v>mSD)egN?L>XaiUY<nrJwJcW2q;kbQpxpjRPXxIB**u-U?C=7w?(@iA'
-    't{IOE|5}iMNh7xi!b39m7T$8P*Nf`26fc38P{9*}$CB*@1}vtbtuf{PrIK-&`;6Mo@(<tE)V*f@lI<)%ti%_yO!<o}Co;Ku3GcRa'
-    'A;VPcvd(B)_6s*xbR|d%0P@l=P#Aj*<0)|*_G1uDnGH*QSKPSX9EGYTpy7KO7(M6Vj(-<S-F7x=olvrq638e7n?FVvGA|u>QFAQ~'
-    'X)&eEg-Wz<&P_}<O{i5@hm=vDms`R;HEc%1IWNi)&zr!zZfA>L_6Sk0MUYGZ0x~9%lJC4(vCW9-0JH9-mfRK3M(dt8i|3q=ZbS?7'
-    'r_$KdD??39LW?*dTQ>gTn$ZSJ03cD=PolV$Ha<`!Ygq+e9r)TdThniC*Zvz!aN61v=Q5v&0OraO7^T-TGP}a1AStn$SY&fcfSC{&'
-    'pQ<!ngg@BF1hTgssftTToX+H3f?l;~q<e*!Xf=5@)arHdYI*MusKq>NkT8QlCgVc5sbivxEh&hExNI@EsYOCCRGf%a>8|x}0#liR'
-    'LTQ|#X!PD7i8^d9XE2%S;nsZ9ujqO!w5(`PFSs<h>E{i@yk$bu?pG1w&FvNNnt|}Zq{QF0V{5U6L>#E-zbiRV$w9^jK1k$;HIG8C'
-    '%BU%ofy@*@YA%K(4DPS`MAyEe43Qw;Z!wa1n+wAVuhM{EL~Ky;{>ZX2p{S4`TK7x!3rpkT7ne``z0?>jOB68VuCj6W`v`As(Je?|'
-    'Ja@F3Om*&RFN{RjKW98?yl<(|XSa~$+DH(=1rTO>+Rb#%o=wW8gUQ&GT(f#cdO0oF-`7%Fzd$P}|Hyq+NvF4y{JH2$F*(p<rzKKf'
-    'Z_Rsc)%&I6KqO*Kt}T8SV-At~n&jeObFVW*XzI7|2w-Skzwp1Yt!Ya<1r{FIEU0>21lGP+zx*N<S%^#}Jh>kezY0bnsKu|mO9M;1'
-    'W^Kmn4L-2@r0TDw<hFz`JwXlsbb00hhJZSq&u3oZx9w$3T|A%<J$9zAl$L^7$TtQ$uUn8FkiI#me?ZHv`1RPRERuK76(tNF7@AQZ'
-    '3R@t94_^H_CTi%dqc9GwFDr)IG)tzn=3Mrq(G%h!{1dbGxO-oQt5rcW=@hYp>^OmGsrZrxF?RFpuK;|lWm{;%xT7_Rc&b&&%!I2S'
-    'zJLoNxf&`}N|9B)jPk7kaI?qLd#XXUB``R&G)R#QNr(TVMlsg({B0M74Lb+$+<TZMN+y{kMy%>OslA}gLCz^3&4Uk64hJyo6^y}G'
-    '26edpM4Q3hR9d8So~zY-T%kD8L@hDm2_Bv^x0gI3LE;@!{nlLIMy=*FjBI{Tbq}qaT85YU<Hxz^8a1Qv2a~&d2y|c1<C}tHf)Gaf'
-    'Y7CzYk@B$XCQ9eyh-JT1L3w}@jlf<C&fg7ADZBy4Uu(G{dsLCubGufZlnN5_M~y=Rv#CH2Zf;Rg$nT&jZI#vCa#&GK$%yzga$ZR|'
-    'NQe{rM1Ec}JK>rw6u`UkG>ExX)IFvP`JN1ZT%IHhKt)wdEL3bG7VM<3Na{0pg(DOW@e4(`$*d^uvKKM`%ZAcjLr6o+BNw&Sd)x<w'
-    'A+hEjB|iurU;r20kY8XpWLcfywK=3oBxCSYhTpNVz7WLXiNVG0Vhq1p#dA$5+cZz4N+S_$u{6lzln;I9)wV;O^~2M#Twi*wiTj_9'
-    'n;7Lc6B$2&l8XS>X|CAUd9Z@GK8f}4-dGP8$L~#`f+pyu+OJEDiA5NkYB)}IQ~)Cca?GE*@R-4O#~}bd@sv9Q$$O!QQ(T#hOc5+D'
-    'l+?J?5hq@?u@e6bSfZ5@Tz|NV&Zd9gyk;5``};>H5y8sCiL3aXOkzId^RyH$@_Q{6m)7MOy0ec=HgY=vUf=X8tYONTM1AbZKRsMV'
-    'j<-zYue>1*ZeF2P<bFO58_Enn&58$Hdg9NgI~K4AiI*0xp)(w4Um$KfU$rV)Bb^)ixuFPOmiQeS{hx6M=HL9=@)=uBJt+@f4&9-*'
-    'C`_HyB%As^7mEfEDH%EhvlyBNrjNbnqyKYtyj82XwZ-EeISjghmPvO+uwbdJY2e#x?S&3|kqb+JQn$Jlq8_bmF7~#=DNig7KC$wa'
-    'c;MFKAQ!?DJmx@vzya~K+_rsl7K{8{Mw%ZIpg3W<3}$awJ4qZ6n+6^nm40Rqmkk~zj!|_ChBt%C*&TWnI=UFoCPPw5CE|eQ7s$U0'
-    'y6`fS6VJq1hprC~SzFi7|K21xWegWdURFWdW0;e0h;t0ZbWVa}UgF(gp}70%mrb&B$D8M$c(jND8zWf8ddexh?5d#3<BlWwS|M7N'
-    'l|-R`1Oe6Qqcd@V$r!Wn5ptqW<szy<xrtHWw?wT&Yzb&cz<j^U3Zba;HH(+uIQowSC{Fp=gv?gL*9x!FHVHc-C2nhuElHceb9HA`'
-    'u=%fcEfuoZJRE2oI!>A}ce$qNK@--%Q-Qtdh$5=49ASI;jRCO*A9yjHu<nB7ht7s8wQ)a;>!xGV>&$zt0;MbCY&OUxnljzLwmJ&x'
-    '5f&$)_Qq`EL>Y(LPT3(<$6NOe!B43#N=$zb#wf_X`f6mCuuD&ln^-PZ7_mTFVkRb6_E0-b%qWj~-uC-|h5bR-TD%lezJDjFES(&W'
-    '4R1aVe)s29UZ1%Tr%%##i9BA0Y=J!|d!{fsuad!T&QK!OEM0yZLAe-buNmS+l$w>u`i2oX0Ne>qTYlENw3rNUI|%xmV}harPhCPb'
-    '?-OE3N6ypK@+Lde=?ky2&Dj5mtpj$_8^$rbf?<|#cSM`Xqi-UPsDu44KdFL+ORM?1u#fWUFsQ`2Snci2<Ku?MYIR~LGfrA>HkZ!1'
-    '+cDna+8m&|<NZsbrUMRS<S#yfg>0Gb<K)}#oe=dszOpx4cWy16izQR1p||OKdQgr>P-)$c4|0*l<Ve46BjoDGPnu+;y@@qvj99lR'
-    'WPWa#{kXxt`NaBg5Cw(^@BLRW!~p}w>XCEyiy|P-v6OG+W;(9(gxpTy>Xx|J4N{<Ztow2O?r}Et(r5(BPPS-^Eh=v_03Kv@y4@-I'
-    'EpEpQJEsB(b?ODh5fP9#iHSz^7f_##2ucDPV`Xes@#r7i=(l>S{-erHkhM7&<4TH~tkMd&gR?xkoc^~rwurjjvlqTp85@0VTo0;C'
-    'S*OKHqsV!;u{Wn*LfYsdPI!iQEFCrN`&0ud=Zp{P{+`8Y)!Ih#i8)GZBXAqjV3pH^Q)9K86i9RSAsXuyZ{il5r3Y9n^^HWGhVO0F'
-    'yw$M%pWk<;MH_o4LOx5sJdMWa=m}|D)lwI|f(kaU6B(=kx(L}N65MYQNA---eNZVl1w~y<cW%TN!m!U2*vu2xE-S310ST7qgASUe'
-    'mrnT_O9N$I%T<`cN+ZlQRfhL>$+8=2sG$!9+xUdK_qh7c6_pThh`(Yz$V_NgAA^)VB$Xa5YIp;lG*W&zfz79=zzd*5lWdP<R*m9k'
-    'XjD*VXS-6RLs2m~F5Gm`SieNPlW7gZMxH`XZay|S`}i8G8dSSc;ee(?$Bga$lr5bVM<crFw^-5^(|RZ<6Exr8Upl>nZ?<PUz)exg'
-    'P%sH7_M^P5x0yez3=SCv2YyR?sL-r;%xB2kTMYab_jKP|dZ=D5l`P~J$|h33*>KwNCk*nZpw>zK#Z>?ptnhRU6GWfvASD#g9PyDv'
-    '+rcH9*CEg~=<u>6cAuUmF3p$Vpb}6?xQ!dlhG&`|t2?HPeDS*PffVVqy($1=XN-=xtjZ>f>bQ>t4^!?nJzcVO0lw~a3t~<bz^G91'
-    'TF%XT0qs3NywIxa;)iJnmMX9n9EHpGuXO4?+G;5Sn5ybC!|vu{<vj_20r(8BLmxGjH*Rwo#t#BlgJe!{T^Z>oL;Oayd{b|0XE|-W'
-    '1;lOWMv-hn7_{m9%rv}<>dg_x+QAo6!44+4jR7)X45YwqXpCqAx>=#M9sz(Jqe%S)ffBi8n+5y`_VX%R$Iv}aH*iZ!vS24#qgQVF'
-    '<X^6+F-Nj~qRW$cZ_+j{1C=7tm`^`fP56VNPZuTVDT~al+r%M7^GDeWU~O!s=Xl=V5MK8qSU|^MDfzMSK~cFYU>UA3vpaYP5r!6-'
-    'UKkdYri<<2KaWtP4!orl%ZXXcNbNppr>MPsX)Y_KBZB(;vA{8|Air&rZD||I4N7S#j}2vSklaAIU#fcpCdzg+RJ7({tcqba$l{-}'
-    '>o7qBYXC}2!hB~Sh_53Y_ST(WJ8GR*<~k?}U$^<dI@P+8>@2P2yhWKvC9L=ag*KWt=^dkteMAwFVpJy-?k0={D6+z+JDZr$BbepR'
-    'DXs6Df}o{0mxnFXupctdE<4<OFQ|_S@a~r@Gp{FbsXoVpm8EcbjlJbG3m$#fWG1;WBjofVRq+`glWV>#=l&45H{zqxGa2^h?|ziF'
-    'bY1@_cK-g6{)9MmFPJEC&N(c?H)*Y^G6U(8MvI{pA=(h}e#{??c!Lot?Y8~amk^KlEVD>1lOw|TMe6J=6|eWAWJQ4*5ye}Hc$<VU'
-    'A40kRh@v##-QhyikGH{1SE3CVtZgC3XHq|Eb*U;oB0(>IzSR7If`Qf*l9e<s&1GF3npKXPbbf(={wdhMfZ^ci{`fxDnT`@cgW^)#'
-    'cqp@8HALKNc($<G1<k^nB>aaT6{8^jC4^lsS(+ujL8@uI=;-Qfse^GOvJr(K0At3gXbQ!iL96ZR>1)usf;+QwhucnLwd8!#Y!fhm'
-    '$qErR@r=Oq`RjU}P<di)pmKNu1WKE^;v^FPOFcTPYv%d5k+C28$$y@D84vPnjIL-@g?y*D-w&Nv{Gcl*6hr|5=vQNz6N4v~X%gmh'
-    'skgDX47&rmLx^JLR=|giBS@&X7#^DSUV`Qk&gA~AFJMAISK893C790}t+cvRW$8cNp+%g=1PkJHxOIOQK`}<v--C}<=@0Wl;Yt)N'
-    '!fEp}UfVg0hDs`(-as)kh@r0o<nXXHNujsKQ$v6E?-5-93ZEJf4Nsc6G(-D|$?e3`tlMnFYZpWB$0=i3yE*dWLZc|-|Ev;ZSZ^mz'
-    'bsrycv4e$2frcDWItKbEL`s02{C*|m?dKs}77uxs!?1umsn5*pk0Z}61SGlCTUP%wKhq`5WkPp;&Ez0zD_md}s<Vom-QnMGCGw7s'
-    'phYNhok(UWf7tAP6Xa^bw~NWTo6A+KBvUnYc*Aa^LTMLodAK<Qva65@vH#jy>#yAYxi;ddC*%l7NRAAf(TFPN8G*~9vDY6o1LVJi'
-    '<bp(giu8w3N9Nv4i5vxI5=@*~b`pfh%Ey6B>Ywpy(##8UV-fb9b7{Ymp8(gkGBzp1&uG1K>2hBzx5*`izudETI5_^PM1~V|9+RtE'
-    '2nA=F(BY(_WHZ%Z%Vx=Q!kM}iIk&wDGCq>tQ$24%-*><t6#Eku-7p)9Wz0ZAI$)h<rmK*SPnBHJ6^lwCSr1Dk=W;--VupV>8wNNe'
-    '8=@7j<%(1bX0{Ez?=Ov0TYnCpv5pOhh+ar}tokE^x`v3c-9c@b{B;r0MG<$#UjD+wiBYBcrz_P5Rv8(G6y1Yp#F!!gaJ{lp@?&D1'
-    'ZePlBvZKqaSJ8-&tFg9R-l{#Wfex9Dmzqk?p_vTa!?3lhC;lp^x;5iL_01!!$UoOXj-(YBzM9&;OoI6p)TQDDT!%NBBG(z(J@-3P'
-    '3i2H7s|F|Y(WScb(@KrWp1Bv{r!D@lET#P(NDOKau!pS=12FE!B{Vkb>?v3Cr&bYH^T&bS%>Wz6cu12R2kP@x7;_3II`~Z+=VPh6'
-    'PvB81GBAOkZ)XnTiuu}jmij%6u2`QV>hAXC-5vC%#cq{n=q|q{{(L$?C3e4JUZ*J2Bnm$WZ#F)ob;^0OE1toRv<OVL;HC#d&>Y%s'
-    'QX#ev%wT%&V+7%?j*$-DUBRXJZk?>(0WU?x4)dU#n1Q#?RoiDekq`4ssU~2J+B}_f;s(IgnLy(i%nL(yWh^P<!k+&QmeHCsh?J#y'
-    '^tLd`tjY8J7QqB0g8><iV=V7dI|Bc<dVLw&*z70>gC*Ey&W}ru&f77gjm`U+*am~7pFAlBxftkw{&`KDMLc)YgMXDjJ9k5SoLOs@'
-    'mJQY!HEK<w!`q_2*TXh^-)5Zq?=FS#+Z<TUjZvT5WH%fLO!^fs<{R2<!djt3joSk87Ar1;68i+E*EmASny19xgfX5S0!Z(7_+LlE'
-    'pL^xELCz9;U~C=UvyoZ1kf9!&F6A93{MX~X8Rz}six1-_kt(fNIQkRxg?#I3ts5yJrvImSAe6xO7GhJjTqw-hS=m<tkH2K$cGI0`'
-    'n(%0hEHDL}m`Ec67MnvoBO=Bqi(EpSHNY6mXMF9a!YONMNw{BcF}?=K?PENuyh3CIdrsl%dDv8^%!`F0>@kghkc|aFiEsSguj&<L'
-    'E{^-Mj?w-rLNwPvTTnPiePpaH$SrvLLc}Ml>g`#+FMx4Ft7b&Qk+EDfh3B|LTSNab?Q|TvW`4UU5%+x(hw~rLRAsa378hz{{uNw@'
-    ')w@*>;ax`dHEau@F!$)J;EP9TYx%8ADCKS`MB(iw4=85u>vz%t4e~9Y0cw>dNXX-obBnfB^DKEM8!1;N*({3o(c~6{77}L$1bO_y'
-    'fAcgoXDlW{O~@t1h!jS{Z)g|%?Gl@6Ox(|_a4S;c{02;;cP4YgYs|IQed4l_G#xYGv#-i1j1lX>l^epmpK`~oBV`Cnc^c1fh_l>L'
-    'r+#5QSWSK}ua;;E7gKg;@ZV;yk0;UUUl6{@VX3t%{ca3%Q*f$$0v~1EV!YDY<R=j<9FT?bWKA*tY;@acaQTK14p`jEjwll=8dB>2'
-    '$?qAhM1F?39aUsBgbb;{><2}OD%i;_uOIep+c|W{OQMH$)h(8J^(5`b3KN+(vFy?`r7LPQedhZ?|6>3-TIhm$RvZSI%7M#Gua#1S'
-    '4#An&HsOoebyaC>i}LpTUSYAp2M#*a$5L1tZLRUjo@rRFpC$g_>#0EYTK|qQwXg!tAgcdzJ;s32WGQoI^s#&Mu1zkPGu{KQ04P%V'
-    'nq#{|K8uRwNa_tY{mi{2<kVW}0+n~vSxXX?wJ2WSgcKr}_c}++dT;|T=6$=irMTZ7N6k*f;Z{k>8hB!x|Bf(|p>av>(<`=L5E3IQ'
-    '66S8^(wP7s`|UiSX&;Lz=0M*GGLQzkg4UBdMIOKUSVp~0clhGN*l8Vll+ifW(IU~lzR><VyRi{hv}~3yb1mNnXdUNu0pPqMj;(*`'
-    'TG?ZJ26`(ytNRBQ<fc;L6RGfGHMlMyBAFvKcTzU8%hedL^Kr~wyt<}%!b9eE-{xQ1rYsz9VRfhyHav6G(m=p-hcUw$;{mxY2tYu#'
-    'IS1a|Kj)w)b3H(0<m$uXlt&ELZ|vdt=1>Z$xc)G?xYz*EOY+-rU!G{FqYb_Dq~=Fub-o3ag`|jh+&kuU>gLU-nFTybAqcs5y{^Ab'
-    'J%yRsq5`Unn~cz+`Rpp|;O2(hOLQ3ACj<Wki%MYbz#b^tI0yVir-DWOY2QGUYKFB#U{(eJ!MCA<M6DKy#i{<KNW?0pz)&kCP)NJj'
-    '$81n*8!?*7gJ&4HrgW)GPoghk>N6K2wOUvr_+Hlef+Yy)K{Z-vxei3Y$t-$Fq5v5Iw1H`!1=qZ29ci^Gn!eV{K?!m-yPc$iB{xoN'
-    'kZY#Udv9Fpw%4XRAJl#xeQnE04*BX!@UNXCIJhd^;(?^~3UeU|rs>$O$vzGTTO=exCeJGN?F^?C1ltBJC5g+;70WeTvvN2Z@FLpW'
-    '69w<E{zXQZk(2=xCc!&fuWWC>NmYr7sr-~^Oit!vWF-rj@8LFLK9B^{UxjBRsAFi+Y08y-5={24MU!kzem6T?qvl*xy=`VvL@_=?'
-    '$rsQQb~32y-;f5;qmqv}64vIs2nFgDUeuF+h}V%L)1o+vAc>dBN5eQXMyVb7&1l)a0B8rDq5e6Dx)hN#hW0XVQ9I-7Lf)eSncESg'
-    'WP5YS28TXtO%$LF_b)!~g*3M`<rHe}&LKf(rCr(c`M^$6=9Fn|S^3^0bQN^jK8TMUZ>(pKSj7#)RZ?OxF8uQx8UE-#=wt35C}ppl'
-    'cnj!Pc5=@+!50%=_AHMnZF!fD46YY2E!j_u8Wy=-G&(Y9N`%SsY$qK%;b_N%&U8GNJY6c+L%@@y^&R|yPXuVy(3Rjf2xh3=(|=~2'
-    'iv@%yxuY5{n>98iie7=0@U1T^w(CEz_oC0lKMN7OQaX)t(k|e1!9<#OsZ&VF48dx90B0^Tex^$cpOl_|P{iCybMQR4^eCeM!TKx8'
-    'K<_yHv6GiYnf};1Z6S_I<QmL!gLY@IwU1Nexp&06dyWzc-R*yLr}#)CM2f<b-7&)UHVYTov#3gYFySyS`aba=u`In&mmL&zDhJ<)'
-    'Xyd5Lfe<oDuUw4GQB;G;JTawwZ13XKUWC+PMMInnos^uZ18hL2$1Enae+WX3TLr{~Dgl;n&P5t1Xvgei=pl=#Y@dAUb_9Jwi9GIe'
-    ';MkE1Q&ttewenmR%bW7t4_uP1Qh@tdk|?_(SQXQgQ&zC1x%4bejNO`|6pNJQ2cVNcFQ0@Dox&)~YwXs2rHQLE+Q#xBtEocaXj07*'
-    'q+(wjz%Pi4Ni3&}=q~P!oopkTejTR^ZwLh)GU)J~!xVlYs?M*Vjs{;zxh6#&c4C!;`bO9@xw%|#--LNqwy;HxMpnIru$4H4kX+gg'
-    'jEGQ#|BT4;bT^_K6^BDHk@p-`yBs=W(dT_qI2x9$!t5ASVo=ksUZl#iM6g#Mk`|^tiUgzN2+B%s=gUqx$*aVhb_Vj6A6VHkybZ4n'
-    '#6#QJx?hoVoYi={$m~HwYc|mD4Hy;)_GF(^PZR3B9$>pNAbeFor$g|e9~q+)Qd?gRdV#VbnSFQxdla#yK9Gb>#yb9p7H2kw<&^_?'
-    'PZlk>)}EFnJ1JZo+VerzgnDN5txm|zKWyXI<?73wJZPVmo8dxYbF-DsD}&x_<TxWtNzn+q%4-K|I{^+bW}0j*)Wxngd|Z!MBc_#3'
-    '7}+F*u)Xe;Q|fic&y89kRG>s>8iN+M#n-L*T#!xzqeX$aE}KZED#`se@o5}HpxjUo&Wm3*5JxAr&&~|oy_NKM!f088eaM#Jx_~eV'
-    ')=2X89<KDQEg6hQr1KhM&=U9X3~11%UY?2f;6f)9iQXqzL-aO3cok)OgO(u1t^U4swhP~`Veo2|K=l917mS7ez<*;;_K+tawT`uN'
-    '%by}W=2z#m&C?VOr6cBi83)d+ihhZwv&e!~|4rB*TBmy0AoWrm0Z4DQz(b0)EzevHdmqnq2L;XnM2wla8Il~ouw1V?C`=*Ms(N1G'
-    'FNE@EiR^=SOyQKH(@xiUGBZbz-fip~nSGQDU-~mCvB+7JZhm>XR1?!w(WbOT0ki$fZ`zD*F>Ma}LGhPh@GCh=-yhx*K<x4?WUoza'
-    'sbg$_icI*akqfu-&n`$vvDpI0cY}Itt~)9r{xTL#1Sv@<?QU?4i9;<+LHQe!61_0Y?H-LF`(d(dXKIZexUd2xJlGQ~cnI-jZh4fE'
-    'Wz+ve)bWN>GeAG01lmu;!_V|UY~9FZ<-wGXnKr{ZoGq{|*Lb)4N^>n3&8K8U?IkR-8Eg^;xu}bfKJ~kKJT_EKscT{B|6<J?gpo8I'
-    'Nn?T#p{^l}(a5w86UMZn;10up$UXxZS^l6hnA(^f6OdfS(nZ07nzSxwR6wAm!^S>;^{Fpa0T82Lje1Q;=jsk9$DH7JlAt%YNh7+#'
-    'YQY#@g$U=K5*aYl@>P5!DmRT)d~!0v-4#;JP+H=Mq*4kYhmELAdL<~KOMG-hIhZ=8Zj7p)0uX&b>uCuUR3_OyW{EF?P&YKezuyIW'
-    '6U+uY)47Ns&zzuaQ$Y?a^^}`6XF@?tt6#VIM1k^TWsZxG=oaQ*<~;s}CCGc2$(zDij~XP1ZFZ^_-(M9jHyFv#{SJmhc1$yW1+>v}'
-    'cz;EWK0$diV<fn3^OqN~j<8OXCC#z_`iIg&AuwvwDzltZL+)rUfVQEgegy5e{D>OcQtw7EFMlOSrJKG;vlD#8Ha1VRf&<S#BJ+#7'
-    '@7SPxwHQ8x)WMA{nUiWg%d@zGm2Crz(wc8}I}LrpPz6Ub;Ly<snhyKN74_aSq{PYvZMDa<(8-}jyzIRkuPLkT$D9=T>{x;ad!eDm'
-    'wts1jQ<%d^<TEZCYOAT(c9H%C&ln{7g+W5t3!>D(@0QYs@t76A>$K;)o9yd97vF@(E9%;nBrM1{y)<NLo4|FY1+>u&S)co<@)^E8'
-    '5Y|Oub@})JLK0;jeDFRP=L6Rs1k^a4OVDfrCYAwilk^rHwmHOgM!uiIpqkjruwEjh9EM6s5e{EvMTrQ!d~^9F7AAH2+m{K`z>Y}T'
-    ';l5~f-3o+MbI<Trey}6X@q4mzs$uVzLUJ7IYdSd!Swb{~5~d&Q&~|WUXAI3RzZaJ5a0X40oS0|4MmKr8(rMGQwqB^){!Nz~LP`tB'
-    'ZS7DK9mx%yD$%xCEE3O-2oXL;G8+icJ9A&$66V9CJhdA5%my5SCuBlj@5yHRY^e^ig4KY9eSbkl;VC^3bm~;9i-E@{fc!DZqednL'
-    '^Jj6MMa~rj55Fy8bGg3M$1+3~t=lrR*F`g!8RQ+&2s#aVzD;0Wq;Gf~Cnl^-b(p@atV)p<{vvedcI#7Ac!BN=#}9A@TT;#2@k81J'
-    '@#`pBs!u7M4<^Ej>NJn4Y&f;by6zCO^4D@>zeRDRltBOZ90Ft1*mXv6eo1s2M^u}$v6hWXh-PC^8Xh=Fqv%LJB_vyWQx4ek`XGMk'
-    'Smx-eZTkg9kPn@Rj=e0T@;%$GY?3ZOC1L)2NXn_Zl9;*mf?0QoJzcFUhheax;E0HPE5E|d$(!zg)hYbrK?%Pk`<bQ--{P6+Z8jAf'
-    'l0)b~rn9~2F*LC4PlJQNT$TsNHTec0@64mWxV@j?6p38#*Gm8bMSy~!agh9h@v<Zxbd!OE2t<LpVIo%J!E~c#TigalO&ffT<+M)f'
-    '++gj$VTVIh2aA_JY@Wi;b6!a52t{bL6r1@8<lE=J*d{mUt*a3Z&z5_v)02R#%rv&SE=1$b`I<}9*-|xClnXkA9PIQKzO`a!K=*yY'
-    'gNT8=Td1WY%Wc=C6qL8n(l{Av<oRTZg)oW?%-Hd!ONUj1gOB#WW6gg82S?j+?}US!v}p1mS~(iQ-_Nki^FfwkB-P77w$f-~dpzUF'
-    'qdL5OC?29ze~7A^9}foi-<VU$b6!DQiY)qwMbkes!7GoRcrggS!7c1ZgAb7}gFCE67(oqW7h!u!mrtl##_%4sGf+wXhCw#kCLzSM'
-    'H3K%i8nFCWXhY%?)gA}I-}aTp`><`cX3fLz8FL?)(HlV@thIrmwc<o(I26pI-0k4^KG00p0Wbq^o@E7wYAhyd)l0=1nOvq!0>tS*'
-    'aZI8WfUbv=tQzn@w2-zcK)|K5FdS1GA&>pn4i|ysF7-)vV-V6Qu-}~Vd0=Yv4!yTx$yxAoGp9E;ojZcRO^mzi!<lHiUZ^f`6OUWw'
-    'q_I5~r!_9Xy)nW0QJn+V29nLU;f-`UM#JRZd2DOqZy^h<Y1C)y`?Y0$q2Bq!2(OBq@oZ%O=qgJTG6cS|IEH#j+!qKy31~ia<NHTc'
-    '8G0`*K1~`jy9x#p(u}OUp4de2;5=$^`?u~PzW6u_Vlly9PcA{svGfwOMO=a<G)Fc|4YG)6hl2XehBt|};u|GQu7mCEk&uu`bT42l'
-    'EUAW)|6S$Uo=YjI>cx6}meAzW?J@`^V0jBnB7im15eoqR`;88`pGO^)<nNIu+FB1sBcLn`NjZcDyvUljf~s8zsaRZegy6qep~d(6'
-    'YR<!+$gKKrtaxXfW&e?y%rI%Mez@ObdpQig0J(brZYpQ?HpG>2-lTsc+$gjU8S8>GIuEg-Nn{oAHuNHY@!vBf`kM<3*ER<u`KFX5'
-    'Ee^fwyWO*2yn%?G`<3Ll$rn?D{1#EECe9km1d+6q$39wU_*P~*o0G2Fd1c^T{B54pdUX#T0%n6}g0uq?;{-6H7S(+O$xSXaP*(B)'
-    '8>M%-^||>p%GDRJD+LT-L6@anXqg16?7559UH|IXk!JfE*eWR#W3N1h=;+7X*QRcA0a#iVkPp0=&PDF$!Q$#10|oRdQyI38s)PwU'
-    '48p0f5ufgx-r6bL_a_xUD{Peor-CZ`-iT|g4m2lW-9-DZwXl5%rZ`XPBjNzoGnjLNhWYB&r}eh#Q6d8Xj@WaEeDY(+h4pJlnO*iF'
-    'qdPQFNf$WZuKwetSQ3+jlYOHOt^d^aF+Wh$4J1*Xo3@JPe>f{X*e7iK-DHh^zM(QU)ijA!Dg+!XVJesS0>i^k4@T16r(5k>Wj#vh'
-    'i?7;9Z&}vzsAvc_#w1Q>3Vj_k4+F^hFKO8C-Gxw&@q0Ncb%K=?aKdv~bXGZH?|R6^IZHP2dIo*rcT9FT4~A0boVqKNC$Llcjjo4O'
-    '+W`%K+j^f_6gvB3_$kh&)|%v84w(b1(8et%p0M+o8@qTDX97%5jF;4Ap+m0sc@?Itq}0`saQP!QL81o&cyX<?yi{MMZqL$|&lcK7'
-    'n75af2o@)GZwI%ijJJ0joubz==A3RttL_8R><>j{Y9X674=Le(14n?2ui)<jcC2C^M@;F|F|dIlZ|=2_el{38Bw6cp-{wAq0+EEZ'
-    '8Nvx!>J|pcDdhR>^7vmv4Di6Jem_9^%F+?yznIXf5YRA*T$W*;X4WHbS~Do8Zn{eySGsm>9HIfvOdACPB@B!36I}ci(s8IX9=0#_'
-    ')Ek8RgsRv#!M|Lqp+6W+<=EeD`kuD^@>XD^bJP4yFDRt!#=`^sZ`B}pV^?Sg0>*|^k593;n1!^)QZ%%>s3twTY?Np8q64*8qA?Wq'
-    'q7-TZ0s4TO%d53NGoXAIhS`qXsbXvY3FSzB?B$1I#BFZj!`hNz1ch-@%dx|xtJcwCFnNx=P20!!1V-E|VFy$Sjtw;K?mejyKQ=WB'
-    '^j`HDm+Y~rp`N;hSW^qdt1lI5F~+56pN4w~^o4CILAATrf}R^dg4na?|FpmhGt0gQD!_Sv-hTmYc*s+BFTYUYxBu#O1DF38borD*'
-    'xLD;NgRDq<zG};|l`PU%D}1}Om-%eS$oHNm##bm<OI`zd!)Xshu?8L{-;MzUAG|<WnzYWOT>Cw%;C0)t80YHA;OA!mF<c1N%1F53'
-    'R#g_+eXtZ(4IcS>DhH*e^S6-QPu@7S*7%c+gsgjur_igqa1qo_b?3B)&?qc9cnEcy*BGtD-a+XE_tvVbZh7WaJyfsJ!KEY4=lJ?-'
-    'F)R?wV9uo3zh3)Gcn={X-Vn_GzckfQ;W`Wrf!8$gz6i}8?evrdy^+{#IW6+;Hxt07>jyfCDV@t|pripErY?8+bNxW>qbU#GFUD17'
-    'oo!3CgV5;@0He~5caEgHj%7$yJGcCSDy$lqHE=^+h$Oqu)oLcM(!kA0Sr6idxIGhs2MKj3kU&CKyx*;B5pK#d=WW8yWYl{e@9b~S'
-    'FA{vzWaZspM<aot?NMop+M9{f#cDhf0>0_Ye3jIN0%2yzw4gQeTnr0>;CGV$L209mOo;kFLd<8tS>vv(XX3p9^+~l_(D?@$r_U2s'
-    'CN8pZ%RxCMP_|xw$xdhH-bt^D$6nxM%UE5R4mN0@O57217;p|q0=u615biAytKiJDcLAp;;}*fUuXeO3eTDVFe4H{$N#NaN$p(lL'
-    'G;K^HfuGa|nfDcG*gHC|X&-sr*d~GNh^N%Ru7)<2pn=Kt-&=qAl1*KbXBrgr&zn)+_~mE^f)yAebk+<ovI50_WGy8PRzf|{|EyNH'
-    'Uqi|4?;+2!<1{aQlw>btRk8)@#h*HsdLmOu0?ar{Jj?oNIIK}KrQ$SrF88OYKh@!A_+Bx*L8W4aw&Z;l*B0a%0oX^xCqrcL@FoP('
-    'y>@6>oLjQ#B4NbfhFNNhNzlFc7Y8MRks#^+SQ>NU`2OW%o&b~<&d;K$<Xj8gc~f56LUFv$(~PO*7%bsKn`MN&lwEW>gb8WtO^Ae%'
-    'aV`({3~P^m?q|?Tt>&OO{u?CHFI~e$)2Dq=9YO<cD&RPVi0;h~p1Q?>>g2<=0?_>mn_mGqfguS3Ww1RD+`kF6C9Ayz`|W0c-7!Tf'
-    'a3$!RU4ev=U^r66Ujop{27CZ63sP0q+<CFDBSrtWeYa?UzwahoTjP#|PgJcUiEO8Or&LyH0#gtVMI=j$)tDufH3ik^_2})?s>_(U'
-    'pSf}Ja(9@9_2yxCyBZ@bI`IOBR=Dir^fPHSO_{JX8jThkSDyxz`{38~M^$O^P>`BYS4E%K@wl!{;r^>%#P|>6cyy6}=K2Sm0PFFe'
-    'm9L+|2cdipP(?f^sw+!ESQ)4XCkw%*bC=b;)o-r~!GoB`;W0`;tHJakds0TJeP4=gYp0#E8qmfBu(dc(IlNRCGl=}z)qRQLrjMCn'
-    '(+(1w%m56XXnv9E=W~|<$q@WupBy^w7ZHg=Kq*$DbowA3mCF8tb?rN#>GDA((4x-C(JWeXixnT1Zn3?H_uTP2%9EJprJ5(m)W<bH'
-    'pHg;$PH6{9sEkKYc0VclNU@=Z*xj&X6`I)JyX29xUr_#cP1O&u3mbCv#A!FPhta3Xryz9L74JMAZ3Fpaf*aevxZOZR8<_YcHgg#z'
-    'JWX06oubjk##{7MRFKl0R9&j&uV-#+3|A^&bW9w(V5QSl8u2Idxj4X8H}G)ww{hUaiZ8|;J00S;Vs2=(v+^0@GJ#=G6cr%Zo!17O'
-    'qLPknK@pxmX0e;@Fuz{Hlhl2!iPhENqY+w^){d=_1E+7M1!z=b<61}Wvdr&xk07uwDfe5OiLlhYSxKl;>??l>7gtz7w%41h^q}ze'
-    'X{q@g^VKaaO^QYoR$<1#cXtOqRF54QpDisVS{$J=<DV(+o1=Pd(1N_BZsBNacL66f%x=6huj*N;?wpBF|IOKl<&_SJWRs9AP7!lm'
-    ')xKD|7&R^)enhecPb8yXz5Q|`RX!k|N?8M+$m;)@TM4f4I?;F~L?01;Sedhf5GZp15Dx(Z$*3oU#wR-mHEbE&&KSG$*wx6a^$Ig?'
-    'LFCFB+6l}Sc+?tU`a6&q99v9P44iF<g-*&drJI*;>(Z>ztL1aZzV6=u&Yrh@LL@)W3LA|EYl2sht&CQl?Txp@*5JJhjui&O&@sv+'
-    '?nj+K0JC~Q%IXP|H{#yDjEdD_OTQy%PW`SW>1Qb(^-=#NzqEM#u)~0?+Ct1l*5V2FdPum!p1`@lAG+7#{~kX;zupd8`6SUmQJGIu'
-    'TvGglaZc>E<vop;c@ae~1ep<PU_b1v0xRUTjNof3q9=A6k=gnx__b+ek)eA+3XaBNaR?s;&u<gOicmYAl&AFfn8CfxzIs306hs%)'
-    '>EV>MOwqBC=PaE#4y~KGF0l6-xyZY2qyl|4H3$X$#L0?8hIKSo0XM+&H^NvAHCH|61jPert6L`bScpN-7mR<YsY!2iFEEZQ8oO%@'
-    'AmgSNI3l?eY>&W2a&GDV*<QFXM#q(QocGKV{PV~=;lw1UX@aT;MKgG6GD$3?syFaIf`7TrNL{(9F%Wt`tQQo@?4*6L1r7^kYbO$f'
-    'PmHCf1kE!Bls5@sL#Mn*(oF7SvXNBgL92j`f~qC(asnBbbTn{qMA}?%{+^{q@i5RCBW4==95|}!0rGTGZrSUGixOoMF(2&DqX#Pi'
-    'xhlwHw#~&k=j^-25j5J`P{jYX)XSu<C$Qu=lVnB!)y0wf?^|^Fa<59kbhllQ#c0ZMX>>CPQyOH+6??L@58nb>k)i9YJy5wKI|#lS'
-    'zxNZ<JqMmo2YPq#kA2|#!5zq4_}^go#?Q&3-Ir*5ILMxyBTQ8Xz8<wm0Z5m!W5ylM(Z%zGMQ^_5O<x$VWME2xZSKq|?BMc+K&w1u'
-    '_VFYt$oWOdYau!%ifqN_Hkf9`9|Z~RjSjZJ1GA!D9Z)eDSy|Y58ddswujnPwil-7udW&7cJpR&2efTh8;)|esHIF&myHfr9{j<Fh'
-    '8>avmxdOqTpF|p2nSkmtc|}0Nk46Uh52l+smE7chTSUvKcM4!O^?W_*y$SkGKrSiT9kjVrooHgS9o=dnZ7?YdMC}~Qo~%IrqUs9>'
-    'r9BL2qF!+McN*WLKrM#o1YDjUc;+FPLhPFHpe|D`SLF{M(w4L7M5chrY=pY5AvOBxdG2qxwRqHjy5bu<o63dEyyXLyZIm?MKg4GW'
-    '%<CMSN;9vJ*Py-86CH4@Y-ca;qvh?F5n3JF@yxwUv+wLUOTM%60vt~UIS^CeE6v<k?Gf9e=OM)OzT0-Vl!^kPOh$xv&n~i4a}rY{'
-    'Wm<6;5VmmN^P49w+E*2VZclJIRH!=I#25&>@Hgh5xYrxBUmLfKA;6$F#5ivS<DNIk(KqW7#q_D@#w@NBELN94qfGdd;H`JbGol%Q'
-    'JHS2CqIcqN%sb=a$<nQ0nARB$-39t=Rx?(MZvxL8k^tgi;hP>v0DX9`5L~m7(W6fPN!Xc@<sA3{94@nm!FV0}W~Bp)3Q2tf8goJ<'
-    'VV>@-sj<3q#-9yH6Ai3xB6LY|SJ&PEj8D%f<imE*)xS)1>iT~g9t+0&tQKz3Kkc3ip({!+;n}cDRORSRP=^Wv6fg++%Sh4Im5J?@'
-    '(wjA<4ww&Qvlyo^x;@~S4ac~JpGw>kCwZ$f%Tw8<#=IGB#3g-Cjn8J)eb}THlI?H-7z2KIM9k}Q7@_h~&)$r*bgYBUQLu)C?_o@s'
-    '?@hLOg??iWcUG+Enkwaks4{FmS85-=(}FivKOTqt_ZUTOE}P~7*84uI-)rY4W}^=#`$eaaK8|G=pqf%gJ8Wd*u*vdo4hXn^f6Ww_'
-    'l2oM&OO!(iChuI!fKH+br*Je>aO^t^O_FQwz^A5<jiR-1W?f=Yu-Knjh7%mvZghQMX5Y(#+Jgrj8d%U-CbTae#>lKXAv#SE9HRnB'
-    'M^ckrWl8*Z-hO)tP4tA&jP%`81PDws$WXkaoUnj%Lw;CL{l?`=%5cz2gLXJsF{nZq4U7efkFc|doQ7NY<X+2)9l9J2C^j?Xq}Goi'
-    '{gaB~<`Y(=Y%LSN#YFtd12ikPTUynJLZ~d!{k{CWOwBFLyqz{$5{nXP{>ZHYy85!{;dwayE|3p~cRb0xEtubuNsukY_b%P6|Nd#Q'
-    '06IwEki9HP@B?(AzT4z&UDjs&o{12$+AfB$6bQtzhC<F-Dg2~L$W8<f4(CM6$IG^NL1H%fiFTPXRml9BHQh3e>Utt<HCnJ8P);})'
-    '-62iJZDxHJkx<Jd1f_TpGP0y?r|C>BGb&PuBz3t5Fov*%$HxdZ!pu`+>%KM+B!s;`2GRB8Odd`+12JNKPT1wsnHJAB%>uD>QkHQ5'
-    'm%wk;abUhChCRa|>?*Jih_y7nbAHXu`bYSwbudSWd_(prR7Of}AX)h<!RBEey_f8yb?U=z)pogKZD=J~nPeDblT+tNWawVMk^lez'
-    '_lN0;xhM^(00FCl1dxCQVU;jKvBYQl0ssI200dcD'
-)
-
-class SM3:
-    def __init__(self, data=b""):
-        if isinstance(data, str):
-            data = data.encode("utf-8")
-        self._data = bytearray(data)
-
-    def update(self, data):
-        self._data.extend(data)
-
-    def digest(self):
-        # Chaquopy/FongMi 环境未必带 cryptography；保留纯 Python SM3 回退。
-        if hashes is not None and hasattr(hashes, "SM3"):
-            digest = hashes.Hash(hashes.SM3())
-            digest.update(bytes(self._data))
-            return digest.finalize()
-        data = bytes(self._data)
-        bit_len = len(data) * 8
-        data += b"\x80"
-        data += b"\x00" * ((56 - len(data) % 64) % 64)
-        data += bit_len.to_bytes(8, "big")
-        iv = [0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
-              0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E]
-        def rol32(v, n):
-            return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
-        for off in range(0, len(data), 64):
-            block = data[off:off + 64]
-            w = [int.from_bytes(block[i:i + 4], "big") for i in range(0, 64, 4)]
-            for j in range(16, 68):
-                x = w[j - 16] ^ w[j - 9] ^ rol32(w[j - 3], 15)
-                w.append((x ^ rol32(x, 15) ^ rol32(x, 23) ^ rol32(w[j - 13], 7) ^ w[j - 6]) & 0xFFFFFFFF)
-            w1 = [w[j] ^ w[j + 4] for j in range(64)]
-            a, b, c, d, e, f, g, h = iv
-            for j in range(64):
-                tj = 0x79CC4519 if j < 16 else 0x7A879D8A
-                ss1 = rol32((rol32(a, 12) + e + rol32(tj, j % 32)) & 0xFFFFFFFF, 7)
-                ss2 = ss1 ^ rol32(a, 12)
-                ff = a ^ b ^ c if j < 16 else (a & b) | (a & c) | (b & c)
-                gg = e ^ f ^ g if j < 16 else (e & f) | ((~e) & g)
-                tt1 = (ff + d + ss2 + w1[j]) & 0xFFFFFFFF
-                tt2 = (gg + h + ss1 + w[j]) & 0xFFFFFFFF
-                d, c, b, a = c, rol32(b, 9), a, tt1
-                h, g, f, e = g, rol32(f, 19), e, (tt2 ^ rol32(tt2, 9) ^ rol32(tt2, 17)) & 0xFFFFFFFF
-            iv = [(x ^ y) & 0xFFFFFFFF for x, y in zip(iv, (a, b, c, d, e, f, g, h))]
-        return b"".join(x.to_bytes(4, "big") for x in iv)
-
-xtime = lambda a: (((a << 1) ^ 0x1B) & 0xFF) if (a & 0x80) else (a << 1)
-
-def rol(num, shift):
-    shift %= 32
-    # Perform the left rotation
-    return ((num << shift) | (num >> (32 - shift))) & 0xFFFFFFFF
-
-def rl8(x: int, k: int) -> int:
-    n = 8
-    s = k & (n - 1)
-    return ((x << s) | (x >> (n - s))) & 0xff
-
-def ror32(value, count):
-    count %= 32
-    low = value << (32 - count)
-    value >>= count
-    value |= low
-    value &= 0xFFFFFFFF
-    return value
-
-def ror(value, count):
-    count %= 64
-    low = value << (64 - count)
-    value >>= count
-    value |= low
-    value &= 0xFFFFFFFFFFFFFFFF
-    return value
-
-def get_key_hash(key, rand):
-    to_hash = bytearray(68)
-    to_hash[:32] = key
-    to_hash[32:36] = rand.to_bytes(4, byteorder='little')
-    to_hash[36:] = key
-
-    d1 = (rand >> 16) & 0x000000ff
-    d2 = (d1 << 11) | (rand >> 24)
-    d2 ^= (d1 >> 5) ^ d1
-    d2 = ~d2 & 0xffffffff
-
-    return SM3(to_hash).digest(), d2.to_bytes(4, "little")
-
-def split_blocks(message, block_size=16, require_padding=True):
-    assert len(message) % block_size == 0 or not require_padding
-    return [message[i:i + 16] for i in range(0, len(message), block_size)]
-
-def add_round_key(s, k):
-    for i in range(4):
-        for j in range(4):
-            s[i][j] ^= k[i][j]
-
-def add_round_key_con(s, k, con):
-    for i in range(4):
-        for j in range(4):
-            s[i][j] ^= k[i][con[j]]
-
-def bytes2matrix(text):
-    """ Converts a 16-byte array into a 4x4 matrix.  """
-    return [list(text[i:i + 4]) for i in range(0, len(text), 4)]
-
-def xor_bytes(a, b):
-    """ Returns a new byte array with the elements xor'ed. """
-    return bytearray(i ^ j for i, j in zip(a, b))
-
-def matrix2bytes(matrix):
-    """ Converts a 4x4 matrix into a 16-byte array.  """
-    return bytearray(sum(matrix, []))
-
-def mix_single_column(a, i):
-    t = a[0][i] ^ a[1][i] ^ a[2][i] ^ a[3][i]
-    u = a[0][i]
-    a[0][i] ^= t ^ xtime(a[0][i] ^ a[1][i])
-    a[1][i] ^= t ^ xtime(a[1][i] ^ a[2][i])
-    a[2][i] ^= t ^ xtime(a[2][i] ^ a[3][i])
-    a[3][i] ^= t ^ xtime(a[3][i] ^ u)
-
-def mix_columns(s):
-    for i in range(4):
-        mix_single_column(s, i)
-
-def inv_mix_columns(s):
-    for i in range(0, 4):
-        inv_mix_single_column(s, i)
-
-def inv_mix_single_column(a, i):
-    u = xtime(xtime(a[0][i] ^ a[2][i]))
-    v = xtime(xtime(a[1][i] ^ a[3][i]))
-    a[0][i] ^= u
-    a[1][i] ^= v
-    a[2][i] ^= u
-    a[3][i] ^= v
-
-    mix_single_column(a, i)
-
-s_box = b''.join([
-    b'\xFA\x7D\x08\x6B\x9C\x59\xB3\x4B\x04\x5F\x39\xD0\x38\x4A\x91\x99',
-    b'\x00\x67\xA6\x20\x9F\xF5\x4D\x82\x73\x26\xEE\xDF\x18\x66\x83\x33',
-    b'\x80\x03\x19\xFB\xD9\xFE\xAE\xAA\xA9\xB0\x52\xC6\x0B\xF3\x79\x25',
-    b'\x4E\x78\xB4\x36\xAC\x5D\x1A\x27\x9E\x88\xDB\xBD\x3C\x63\xEC\x49',
-    b'\x15\xC1\x30\x1F\xDC\xB8\x56\xD4\x6C\xCD\xCA\x09\x43\xC8\x35\xA3',
-    b'\xEF\x1E\xF4\x96\xD2\xFC\x0E\x72\x7B\x94\x84\xD1\xEA\x45\x5A\x62',
-    b'\x02\x3F\xD3\x12\x81\x34\x2B\xDD\x7E\xE6\x28\xF2\xA5\x46\x13\x01',
-    b'\x3B\x21\xF6\x61\x37\x29\x2A\x0D\xED\x8C\xAF\xBF\x9D\x5C\xBB\x24',
-    b'\x76\x0F\x75\xE4\x53\x89\xE1\x98\x8D\xB1\x9A\x65\x70\x4F\x54\x4C',
-    b'\x58\xAB\x6E\x6F\x8B\x23\xC4\x07\x11\x0C\xBA\xCF\xA0\xA4\x8E\xD8',
-    b'\x05\x3D\x14\xB2\xDA\x74\xC3\xD7\xE7\xBE\xD6\x7F\xDE\x48\x16\x3E',
-    b'\x85\x90\xA1\x55\xB7\x77\x42\x22\xC9\x86\x50\x2E\x17\xF9\x64\x31',
-    b'\x2C\x9B\xF1\x6D\x1C\x44\x68\xE3\xE9\xA8\x93\x97\xCB\x32\x57\xEB',
-    b'\xE5\x71\x6A\xAD\xC0\xCC\xC7\xC5\xFD\x60\x1D\xA2\x2D\x47\xA7\xE2',
-    b'\x51\x69\x5E\x7A\xCE\x0A\x41\xB6\x95\x8F\xF7\xB9\x87\xE0\x3A\x06',
-    b'\x10\x8A\xB5\xF8\x5B\xD5\xF0\xBC\x92\xFF\x7C\x2F\xC2\xE8\x1B\x40',
-    b'\xEC\x1B\xDA\xBD\xBA\x98\x91\x0C\xB2\x2B\x83\x41\x34\x67\xFB\x0A',
-    b'\xD8\x76\xB5\x46\x05\x59\x61\x23\x75\x90\x87\x2A\xE3\x50\x15\x4C',
-    b'\xAC\xB1\x79\xEB\xAE\xE5\x95\x47\x04\x68\xF0\x86\x3D\x51\x8B\x0F',
-    b'\xCA\x8E\xE4\xB9\x4E\xF2\x12\x82\xBC\x0E\xD5\xF7\xEF\x28\x25\xCF',
-    b'\x5B\x5D\xE9\x6A\x55\x02\xE1\x33\xBE\x93\xE7\xF5\xAD\x9D\x3E\x39',
-    b'\x24\xA8\xE2\xFA\x17\x57\xD0\x7A\x0D\x08\x30\xD6\xB8\xA3\x8D\xFD',
-    b'\x07\x9A\xC4\x1E\x6E\x22\x64\x97\xD2\x1D\xB0\xBF\x45\x66\x3F\x6C',
-    b'\xDD\xDB\x27\x80\xA7\x11\xDC\xA6\xC5\x52\xF8\xC0\xB6\xC8\x5C\x00',
-    b'\x73\x60\x7B\xA0\x19\x13\xAA\xC9\x35\x48\x4B\xD3\xA4\xCD\x9F\x99',
-    b'\xF3\x10\x44\x40\x54\x7E\x29\xF4\x06\x1F\xA2\xAB\xA1\x2F\x3C\xF6',
-    b'\xAF\x85\x62\x36\x21\x7F\x5E\xDF\x20\x1A\xB3\xB4\xE6\xFF\x72\x84',
-    b'\x8F\x65\x26\x94\x5A\x77\xEA\x43\x78\xC7\x4A\xCC\x2C\x14\x6B\xC6',
-    b'\xE8\x74\x53\xFC\xD4\x1C\xCE\x31\x70\x03\x18\x8C\x96\x38\x32\x89',
-    b'\xF1\x3A\x5F\xD7\xF9\xA9\x69\xB7\x63\x37\x58\xC2\x3B\xC3\x71\xCB',
-    b'\x9E\x92\x01\x8A\x0B\x4D\x88\x9B\xBB\x4F\x6D\x6F\xE0\xFE\xA5\x49',
-    b'\xDE\x56\x16\x09\xED\x9C\xC1\x2D\xEE\x81\x7D\xD9\x7C\xD1\x2E\x42',
-    b'\x5B\x4D\xC1\xA6\x5D\xEA\x44\xFD\x45\x4E\x1B\xA1\x3F\xD1\x89\xE1',
-    b'\x7D\x2F\xAA\xDB\xAB\xAD\x59\xCB\xB1\xCE\x9A\x28\xC9\xE0\xF6\x70',
-    b'\x39\x4A\xD7\xFF\x30\xF5\xDD\xBC\x57\x3B\x11\x8D\xB2\xEE\x00\xB6',
-    b'\xE6\x1A\x5A\x7C\xF9\xDE\xC4\xCD\x2E\x80\xBB\xB9\x4C\xA5\x9F\x84',
-    b'\x08\xC6\x6F\x42\x6C\xF0\x27\xE7\x8B\x3A\x9C\x51\xFB\x67\x21\x75',
-    b'\x41\x31\xA7\xCA\x20\x43\x2A\xB7\xBF\xD9\x7A\xF2\xB5\xF8\x8C\x2C',
-    b'\x23\x83\x4F\x8F\x60\xA0\x04\x13\x37\x14\xE3\x01\xC5\x63\x66\x5C',
-    b'\x74\x81\xDF\x58\xBD\x68\x90\x3D\xD2\xB3\x34\xF4\x19\x93\x32\x29',
-    b'\xD6\x49\xAE\x0D\x4B\xD8\x07\x9E\xAC\x1E\x2D\x0B\x40\xB8\x72\xBA',
-    b'\x76\x10\x71\xA8\xE4\x56\x1D\x48\xFE\xE5\xC2\x47\x91\xDA\x87\x26',
-    b'\x9D\x1F\x88\x6B\xC0\x98\xBE\x25\x09\x97\x33\xA3\x85\x16\x5E\x7F',
-    b'\xDC\x6E\x54\xE9\xF7\xA9\xC8\xE8\xC3\x77\xD0\x82\x2B\xEC\x02\x62',
-    b'\x8A\x92\x0E\x3E\xB0\x0F\x05\xF3\xF1\x96\x78\x38\x86\x36\x18\x3C',
-    b'\x24\xCF\x0A\xB4\x53\xCC\x61\x65\xA4\xC7\x94\xD5\x15\x7E\x6D\xEF',
-    b'\x79\x22\x35\x12\x6A\x8E\x52\x06\x55\x7B\x46\x64\x50\x95\xE2\x0C',
-    b'\xED\xD3\x17\x03\xA2\x9B\x99\xEB\x1C\xFC\xAF\xD4\x73\x69\xFA\x5F',
-    b'\xF7\x2C\x1E\xBF\xC8\xE1\xF3\x9F\x76\x80\x71\x48\xAA\x94\xAD\x64',
-    b'\xFB\x89\xC6\x60\xC3\x32\xB3\x4D\xD2\xE0\x44\xDD\x5F\xA8\xB1\xC7',
-    b'\x68\x23\x34\xC9\x6D\x12\x7F\xB7\xEB\x15\xBE\xA9\xD1\x78\x93\xA0',
-    b'\x0C\x92\xA4\xD7\x47\xE3\x8A\xC2\x70\xAB\x26\x41\x9A\x79\xA7\xD8',
-    b'\x14\x85\x8F\xC0\x6F\x56\xD0\x8C\x11\xB9\x2E\x3C\xE2\x9D\xCF\x0E',
-    b'\xDE\x03\x5D\x46\x3E\xCD\x38\x43\x0F\x33\x5A\xD9\x1A\x65\x6C\x22',
-    b'\x3B\xFC\x30\xA6\x88\xEA\x37\xA2\xB4\x8D\x8E\x51\x9C\xD6\x40\xEE',
-    b'\xF9\xF8\x84\xF4\xAE\x97\xE9\xCA\x0A\x45\x67\x57\x04\x2F\x83\x5C',
-    b'\xD5\xC5\xC4\x82\xB6\xA3\x91\x98\x1F\x4A\xAC\x96\x81\x6E\xCB\x1B',
-    b'\x09\x08\xAF\x18\x95\x49\x7D\x54\xED\xFA\x16\x31\x3A\xDA\xB8\x66',
-    b'\xF5\xA5\xF1\xFE\x10\x01\x06\x74\xCC\x63\xDF\x7C\x28\x25\xF6\xCE',
-    b'\xB2\x4F\x8B\xE5\xBC\x87\x69\xBB\x86\x21\x07\x00\x36\xE7\x0B\x50',
-    b'\x59\x9B\x1C\xE8\x62\x58\x19\x61\xF2\xBD\x27\x5E\xBA\x1D\xE6\x99',
-    b'\x42\x3D\x0D\x2A\xB5\xDC\x5B\x29\xF0\x2D\x4C\x53\x7B\x6A\x73\x4E',
-    b'\x3F\x75\xFF\x4B\xA1\x35\x17\x55\x72\x39\x20\xD3\xB0\xFD\xEF\x02',
-    b'\xEC\x77\x7E\xE4\x2B\xDB\x90\xC1\x05\x9E\x7A\xD4\x52\x6B\x24\x13'])
-
-inv_s_box = bytearray(1024)
-
-class AES_V3():
-    r_con = [[1, 0, 2, 3], [1, 3, 0, 2], [0, 1, 3, 2], [1, 0, 2, 3]]
-    r_con2 = [[1, 0, 2, 3], [2, 0, 3, 1], [0, 1, 3, 2], [1, 0, 2, 3]]
-    r_orders = [[0, 9, 14, 11, 4, 13, 2, 7, 8, 1, 6, 15, 12, 5, 10, 3],
-                [0, 9, 14, 15, 4, 13, 2, 7, 8, 1, 6, 3, 12, 5, 10, 11],
-                [0, 9, 14, 7, 4, 13, 2, 11, 8, 1, 6, 3, 12, 5, 10, 15],
-                [0, 9, 14, 11, 4, 13, 2, 7, 8, 1, 6, 15, 12, 5, 10, 3]]
-
-    def __init__(self, aes_key, khronos):
-        self.word_size = khronos & 3  # khronos - (khronos & -4)
-        self.aes_key = aes_key
-
-        self.s_box = s_box[self.word_size << 8:]
-        self.inv_s_box = inv_s_box[self.word_size << 8:]
-
-        self.master_key = self._expand_key()
-        self._key_matrices = bytes2matrix(self.master_key)
-        self.con = self.r_con[self.word_size]
-        self.con2 = self.r_con2[self.word_size]
-
-        self.order = self.r_orders[self.word_size]
-
-    def _expand_key(self):
-        init_values = [0xca025ddc, 0x823dc546, 0xc9420583, 0xc298225f]
-        init_value = init_values[self.word_size]
-        mk = bytearray(init_value.to_bytes(4, "little"))
-        mk = mk * 4
-
-        mk = xor_bytes(mk, self.aes_key)
-        mk += bytearray(32)
-
-        rounds = 8
-
-        for i in range(4, 12):
-            idx = 4 * (i - 1)
-            k0, k1, k2, k3 = mk[idx], mk[idx + 1], mk[idx + 2], mk[idx + 3]
-
-            if i & 3 == 0:
-                k00 = (init_value >> (rounds & 24)) ^ self.s_box[k1]
-                k1 = self.s_box[k2]
-                k2 = self.s_box[k3]
-                k3 = self.s_box[k0]
-                k0 = k00 & 0xff
-            rounds += 2
-
-            mk[idx + 4] = k0 ^ mk[idx - 12]
-            mk[idx + 5] = k1 ^ mk[idx - 11]
-            mk[idx + 6] = k2 ^ mk[idx - 10]
-            mk[idx + 7] = k3 ^ mk[idx - 9]
-        return mk
-
-    @staticmethod
-    def sum_data(data):
-        key = bytearray(32)
-        for i in range(31):
-            idx = i * 8
-            n0 = (data[idx] >> 4) & 2
-            n1 = n0 | data[idx + 1] & 64
-            n2 = n1 | (data[idx + 2] >> 2) & 1
-            n3 = n2 | (data[idx + 3] << 3) & -128
-            n4 = n3 | (data[idx + 4] >> 1) & 4
-            n5 = n4 | (data[idx + 5] << 3) & 16
-            n6 = n5 | (data[idx + 6] << 5) & 32
-            n7 = n6 | (data[idx + 7] >> 4) & 8
-            key[i] = (n7 & 0xff)
-
-        key[31] = 1
-        return key
-
-    @staticmethod
-    def mix_columns(data, key):
-        data = bytearray(data)
-
-        for i in range(31):
-            kk = key[i]
-            idx = i * 8
-            # print(k, data[idx + 1], (data[idx + 1] & -65) | (k & 64))
-            data[idx + 0] = (data[idx + 0] & -33) | ((kk << 4) & 0xff & 32)
-            data[idx + 1] = (data[idx + 1] & -65) | (kk & 64)
-            data[idx + 2] = (data[idx + 2] & -5) | ((kk * 4) & 4)
-            data[idx + 3] = (data[idx + 3] & -17) | ((kk >> 3) & 16)
-            data[idx + 4] = (data[idx + 4] & -9) | ((kk + kk) & 8)
-            data[idx + 5] = (data[idx + 5] & -3) | ((kk >> 3) & 2)
-            data[idx + 6] = (data[idx + 6] & -2) | ((kk >> 5) & 1)
-            data[idx + 7] = (data[idx + 7] & 127) | ((kk << 4) & 0xff & -128)
-
-        return data
-
-    def encrypt(self, data, iv):
-        plaintext = self.sum_data(data)
-        blocks = []
-        previous = iv
-        for plaintext_block in split_blocks(plaintext):
-            x = xor_bytes(plaintext_block, previous)
-            block = self.encrypt_block(x)
-            blocks.append(block)
-            previous = block
-
-        key = b''.join(blocks)
-        # key = bytes.fromhex('a22c23b05bb4a831d31bbdbd1327c5f84991bca3e7d8df24e52f58b7ac61f2e0')
-        # print("sign_key", key.hex())
-        data = self.mix_columns(data, key)
-        return key[-1:] + data
-
-    def encrypt_block(self, plaintext):
-        # print("b000", plaintext.hex())
-        plain_state = bytes2matrix(plaintext)
-
-        add_round_key_con(plain_state, self._key_matrices[0:4], self.con2)
-        # print("b001", matrix2bytes(plain_state).hex())
-
-        for i in range(1, 3):
-            self.sub_bytes(plain_state)
-            # print("b003", matrix2bytes(plain_state).hex())
-            self.shift_rows(plain_state)
-            # print("b004", matrix2bytes(plain_state).hex())
-            if i == 1:
-                self.shift_rows_con(plain_state, self.con2)
-                mix_columns(plain_state)
-
-            add_round_key_con(plain_state, self._key_matrices[i * 4:], self.con2)
-
-        add_round_key(plain_state, self._key_matrices[4:])
-
-        return matrix2bytes(plain_state)
-
-    def decrypt(self, ciphertext, iv, data):
-        assert len(iv) == 16
-
-        blocks = []
-        previous = iv
-
-        for ciphertext_block in split_blocks(ciphertext):
-            dc = xor_bytes(previous, self.decrypt_block(ciphertext_block))
-            # dc = matrix2bytes(dcm)
-            blocks.append(dc)
-            previous = ciphertext_block
-
-        key = b''.join(blocks)
-        # print("sign_key", key.hex())
-        data = self.mix_columns(data, key)
-        return data
-
-    def decrypt_block(self, ciphertext):
-        assert len(ciphertext) == 16
-        cipher_state = bytes2matrix(ciphertext)
-
-        # print("b000", matrix2bytes(cipher_state).hex())
-        add_round_key(cipher_state, self._key_matrices[4:])
-        #         print("b001", matrix2bytes(cipher_state).hex())
-
-        for i in range(2, 0, -1):
-            add_round_key_con(cipher_state, self._key_matrices[i * 4:], self.con2)
-            #             print("b002", i, matrix2bytes(cipher_state).hex())
-
-            if i == 1:
-                inv_mix_columns(cipher_state)
-                self.shift_rows_con(cipher_state, self.con)
-
-            self.inv_shift_rows(cipher_state)
-            #             print("b004", i, matrix2bytes(cipher_state).hex())
-            self.inv_sub_bytes(cipher_state)
-        #             print("b005", i, matrix2bytes(cipher_state).hex())
-
-        add_round_key_con(cipher_state, self._key_matrices[0:4], self.con2)
-
-        return matrix2bytes(cipher_state)
-
-    def shift_rows_con(self, s, c):
-        for i in range(4):
-            # c = self.con
-            s[i][0], s[i][1], s[i][2], s[i][3] = s[i][c[0]], s[i][c[1]], s[i][c[2]], s[i][c[3]]
-
-    def shift_rows(self, s):
-        bs = matrix2bytes(s)
-        for i in range(4):
-            for j in range(4):
-                s[i][j] = bs[self.order[i * 4 + j]]
-
-    def inv_shift_rows(self, s):
-        order = bytearray(16)
-        for i in range(16):
-            order[self.order[i]] = i
-
-        bs = matrix2bytes(s)
-        for i in range(4):
-            for j in range(4):
-                s[i][j] = bs[order[i * 4 + j]]
-
-    def sub_bytes(self, s):
-        for i in range(4):
-            for j in range(4):
-                s[i][j] = self.s_box[s[i][j]]
-
-        s[0], s[1], s[2], s[3] = s[self.con2[0]], s[self.con2[1]], s[self.con2[2]], s[self.con2[3]]
-
-    def inv_sub_bytes(self, s):
-        for i in range(4):
-            for j in range(4):
-                s[i][j] = self.inv_s_box[s[i][j]]
-        s[0], s[1], s[2], s[3] = s[self.con[0]], s[self.con[1]], s[self.con[2]], s[self.con[3]]
-
-def leftCircularShift(k, bits):
-    bits = bits % 32
-    k = k % (2 ** 32)
-    upper = (k << bits) % (2 ** 32)
-    result = upper | (k >> (32 - (bits)))
-    return (result)
-
-def blockDivide(block, chunks):
-    result = []
-    size = len(block) // chunks
-    for i in range(0, chunks):
-        result.append(int.from_bytes(block[i * size:(i + 1) * size], byteorder="little"))
-    return (result)
-
-def F(X, Y, Z):
-    return ((X & Y) | ((~X) & Z))
-
-def G(X, Y, Z):
-    return ((X & Z) | (Y & (~Z)))
-
-def H(X, Y, Z):
-    return (X ^ Y ^ Z)
-
-def I(X, Y, Z):
-    return (Y ^ (X | (~Z))) & 0xffffffff
-
-def FF(a, b, c, d, M, s, t):
-    result = b + leftCircularShift((a + F(b, c, d) + M + t), s)
-
-    return (result)
-
-def GG(a, b, c, d, M, s, t):
-    result = b + leftCircularShift((a + G(b, c, d) + M + t), s)
-    return (result)
-
-def HH(a, b, c, d, M, s, t):
-    result = b + leftCircularShift((a + H(b, c, d) + M + t), s)
-    return (result)
-
-def II(a, b, c, d, M, s, t):
-    result = b + leftCircularShift((a + I(b, c, d) + M + t), s)
-    return (result)
-
-def sum_md5(data):
-    check_sum = 0x20220420
-    for i in range(12):
-        if i % 2 == 0:
-            temp = (check_sum >> 3) ^ check_sum
-            check_sum = data[i] ^ (check_sum << 7)
-        else:
-            temp = (check_sum >> 5) ^ check_sum
-            check_sum = data[i] | (check_sum << 11)
-            check_sum ^= 0xffffffff
-
-        check_sum ^= temp
-        check_sum &= 0xffffffff
-
-    check_sum |= 4
-    check_sum ^= 0x1000000
-    return check_sum
-
-SV2 = [0xa7aefe20, 0x7149f1d6, 0x47e4ca07, 0xe9b58f67, 0x93b924de, 0xc614d0f5, 0x38afe0ef, 0xb2bbad73,
-       0xe24444c3, 0x9d3aec9b, 0xdf7b37e4, 0xd8b16d40, 0xf8ac31b8, 0x76b9a90b, 0x31d833ee, 0x953fce64,
-       0x353595a4, 0x4609c13b, 0x36925008, 0x8c6d0925, 0x5df5c177, 0x1cfbf52b, 0x8a4fa7f0, 0x114ca35e,
-       0x8193f984, 0x7a7a8733, 0x316ab4d5, 0x3c20cfc9, 0xa6d84453, 0x3a18500c, 0x798ec47a, 0x97a76b28,
-       0x66c4ff96, 0x51716443, 0xdd2fc3b, 0xb5696da7, 0xbbeb3ac5, 0x5c53d204, 0xd32608ce, 0x7279b9ec,
-       0xf4188ecf, 0xf7d793db, 0x332cc491, 0xab76ae15, 0x9bebe727, 0x18a01384, 0x5be9f8a7, 0x5f90a754,
-       0x39b663c0, 0x36673c83, 0x7c92f514, 0x9d7d94d7, 0xe2e8d9aa, 0x5f7e9ea9, 0x7abd4551, 0x569e05da,
-       0x40a25632, 0x3df5a9a5, 0xbab37d80, 0x454286dc, 0x3f5d4e78, 0x3d7b75d, 0xb1fe4af7, 0xa5ab26a3]
-
-def md5sum_v3(msg, count_v2, orders, count_v1, n=0):
-    count = count_v2 & 0xff
-
-    sv = [0] * 64
-    for i in range(64):
-        sv[i] = ror32(SV2[i], count_v1)
-
-    start = [
-        ror32(0x79e0f2fb, count),
-        ror32(0xc8b52570, count),
-        ror32(0xebc2f8cd, count),
-        ror32(0x7c104d93, count)
-    ]
-
-    count = (count_v2 + 6) & 0xff
-    end = [
-        ror32(0x19be4866, count),
-        ror32(0xe85986b4, count),
-        ror32(0xe19b326e, count),
-        ror32(0x71d1d7d4, count)
-    ]
-    A = start[0]  # 0x79e0f2fb
-    B = start[1]  # 0xc8b52570
-    C = start[2]  # 0xebc2f8cd
-    D = start[3]  # 0x7c104d93
-
-    a = A
-    b = B
-    c = C
-    d = D
-    block = msg[:64]
-    M = blockDivide(block, 16)
-
-    order1 = orders[:16]
-    order2 = orders[16:32]
-    order3 = orders[32:48]
-    order4 = orders[48:]
-    # Rounds
-    a = FF(a, b, c, d, M[order1[0]], 7, sv[0])
-    d = FF(d, a, b, c, M[order1[1]], 12, sv[1])  # 0xb6bc6ddb
-    c = FF(c, d, a, b, M[order1[2]], 17, sv[2])  # 0xf80b15d4
-    b = FF(b, c, d, a, M[order1[3]], 22, sv[3])
-    a = FF(a, b, c, d, M[order1[4]], 7, sv[4])
-    d = FF(d, a, b, c, M[order1[5]], 12, sv[5])
-    c = FF(c, d, a, b, M[order1[6]], 17, sv[6])
-    b = FF(b, c, d, a, M[order1[7]], 22, sv[7])
-    a = FF(a, b, c, d, M[order1[8]], 7, sv[8])
-    d = FF(d, a, b, c, M[order1[9]], 12, sv[9])
-    c = FF(c, d, a, b, M[order1[10]], 17, sv[10])
-    b = FF(b, c, d, a, M[order1[11]], 22, sv[11])
-    a = FF(a, b, c, d, M[order1[12]], 7, sv[12])
-    d = FF(d, a, b, c, M[order1[13]], 12, sv[13])
-    c = FF(c, d, a, b, M[order1[14]], 17, sv[14])
-    b = FF(b, c, d, a, M[order1[15]], 22, sv[15])
-
-    a = GG(a, b, c, d, M[order2[0]], 5, sv[16])
-    d = GG(d, a, b, c, M[order2[1]], 9, sv[17])
-    c = GG(c, d, a, b, M[order2[2]], 14, sv[18])
-    b = GG(b, c, d, a, M[order2[3]], 20, sv[19])
-    a = GG(a, b, c, d, M[order2[4]], 5, sv[20])
-    d = GG(d, a, b, c, M[order2[5]], 9, sv[21])
-    c = GG(c, d, a, b, M[order2[6]], 14, sv[22])
-    b = GG(b, c, d, a, M[order2[7]], 20, sv[23])
-    a = GG(a, b, c, d, M[order2[8]], 5, sv[24])
-    d = GG(d, a, b, c, M[order2[9]], 9, sv[25])
-    c = GG(c, d, a, b, M[order2[10]], 14, sv[26])
-    b = GG(b, c, d, a, M[order2[11]], 20, sv[27])
-    a = GG(a, b, c, d, M[order2[12]], 5, sv[28])
-    d = GG(d, a, b, c, M[order2[13]], 9, sv[29])
-    c = GG(c, d, a, b, M[order2[14]], 14, sv[30])
-    b = GG(b, c, d, a, M[order2[15]], 20, sv[31])
-
-    a = HH(a, b, c, d, M[order3[0]], 4, sv[32])
-    d = HH(d, a, b, c, M[order3[1]], 11, sv[33])
-    c = HH(c, d, a, b, M[order3[2]], 16, sv[34])
-    b = HH(b, c, d, a, M[order3[3]], 23, sv[35])
-    a = HH(a, b, c, d, M[order3[4]], 4, sv[36])
-    d = HH(d, a, b, c, M[order3[5]], 11, sv[37])
-    c = HH(c, d, a, b, M[order3[6]], 16, sv[38])
-    b = HH(b, c, d, a, M[order3[7]], 23, sv[39])
-    a = HH(a, b, c, d, M[order3[8]], 4, sv[40])
-    d = HH(d, a, b, c, M[order3[9]], 11, sv[41])
-    c = HH(c, d, a, b, M[order3[10]], 16, sv[42])
-    b = HH(b, c, d, a, M[order3[11]], 23, sv[43])
-    a = HH(a, b, c, d, M[order3[12]], 4, sv[44])
-    d = HH(d, a, b, c, M[order3[13]], 11, sv[45])
-    c = HH(c, d, a, b, M[order3[14]], 16, sv[46])
-    b = HH(b, c, d, a, M[order3[15]], 23, sv[47])
-
-    a = II(a, b, c, d, M[order4[0]], 6, sv[48])
-    d = II(d, a, b, c, M[order4[1]], 10, sv[49])
-    c = II(c, d, a, b, M[order4[2]], 15, sv[50])
-    b = II(b, c, d, a, M[order4[3]], 21, sv[51])
-    a = II(a, b, c, d, M[order4[4]], 6, sv[52])
-    d = II(d, a, b, c, M[order4[5]], 10, sv[53])
-    c = II(c, d, a, b, M[order4[6]], 15, sv[54])
-    b = II(b, c, d, a, M[order4[7]], 21, sv[55])
-    a = II(a, b, c, d, M[order4[8]], 6, sv[56])
-    d = II(d, a, b, c, M[order4[9]], 10, sv[57])
-    c = II(c, d, a, b, M[order4[10]], 15, sv[58])
-    b = II(b, c, d, a, M[order4[11]], 21, sv[59])
-    a = II(a, b, c, d, M[order4[12]], 6, sv[60])
-    d = II(d, a, b, c, M[order4[13]], 10, sv[61])
-    c = II(c, d, a, b, M[order4[14]], 15, sv[62])
-    b = II(b, c, d, a, M[order4[15]], 21, sv[63])
-
-    A = (A + a) % (2 ** 32) ^ end[0]
-    B = (B + b) % (2 ** 32) ^ end[1]
-    C = (C + c) % (2 ** 32) ^ end[2]
-    D = (D + d) % (2 ** 32) ^ end[3]
-
-    result = bytearray(
-        A.to_bytes(4, "little") + B.to_bytes(4, "little") + C.to_bytes(4, "little") + D.to_bytes(4, "little"))
-
-    result += sum_md5(result).to_bytes(4, "little")
-    return result
-
-def bxor(b1, b2):
-    b3 = bytearray(len(b1))
-    for i in range(len(b1)):
-        b3[i] = b1[i] ^ b2[i]
-    return b3
-
-def get_iv(iv, data):
-    for i in range(len(data)):
-        if i & 1 == 0:
-            iv = (iv >> 4) ^ iv ^ (iv << 6) ^ data[i]
-        else:
-            iv = ~((iv >> 7) ^ iv ^ (data[i] | iv << 12))
-        iv = iv & 0xffffffff
-    return iv
-
-def hash_f13(query_sm3, body_md5_bytes, ts_bytes, khronos):
-    iv = get_iv(0x20230928, query_sm3)
-    iv = get_iv(iv, body_md5_bytes)
-    iv = get_iv(iv, ts_bytes)
-
-    iv_v0 = ((iv & 15) * 171) >> 9
-    branch = (iv & 15) - ((iv_v0 * 3) & 0xff)
-    if branch == 0:
-        return branch_0(iv_v0, khronos, query_sm3, body_md5_bytes, ts_bytes)
-    elif branch == 1:
-        return branch_1(iv_v0, khronos, query_sm3, body_md5_bytes, ts_bytes)
-    elif branch == 2:
-        return branch_2(iv, khronos, query_sm3, body_md5_bytes, ts_bytes)
-    else:
-        raise Exception("no branch: " + str(branch))
-
-def branch_0(iv_v0, khronos, query_sm3, body_md5_bytes, ts_bytes):
-    tt01 = [0xc4a78580, 0xb3c0fd39, 0xc58c5686, 0xc9aa3ba7, 0xf5a7adf2, 0x963c2ed1]
-    iv_v1 = tt01[iv_v0]
-
-    count_v1 = (iv_v1 + khronos + 1) & 0xff
-    count_v2 = (iv_v1 + khronos) & 0xffffffff
-
-    tt02 = [0xebb64faf, 0x7aadcc2, 0xcf3187bf, 0xe01138ff, 0x6d0bfcff, 0x5a30a3be, 0xb41ad638, 0x34180eb8, 0xf233eb6f,
-            0xb1a584cc, 0xccc30dc7, 0x47d1db51, 0xd55653de, 0x70a84fa1, 0x57473c12, 0xf76f0288, 0x2c077f0a, 0xda0dcad0,
-            0xfbb86f6c, 0xfdc4cf00, 0x688a020d, 0xe676c6a6, 0x8cd6338b, 0x1a3c8d0e, 0xcce8b06b, 0x6ad0ed0b, 0xa0522717,
-            0xdc71ac83, 0x2285db71, 0xd5b4dda6, 0x736f8650, 0x6560306c, 0x617ce2a6, 0xe423417e, 0xa40e143, 0x544e4032,
-            0x88dffb2a, 0x716c1ae0, 0x4c467a88, 0x5b23bb3, 0xe1d0b866, 0xbaa3dcb8, 0xae3374d3, 0xc3381a50, 0x1702f75b,
-            0xfe6da368, 0xf0b4cf48, 0x4e0ffbb8, 0x72aad10d, 0x26c53a3d, 0xf2bce0f6, 0xb4557581, 0x4a257fdd, 0x8c3182a2,
-            0xab0b3b86, 0x3d5dfb14, 0x4f103634, 0xd37b52d7, 0x444eff16, 0xeb0a33d1, 0x6ca86f6e, 0x284ba7, 0x8387cfa,
-            0x5fb37586]
-
-    tt03 = [0] * 64
-    for i in range(0, 64):
-        tt03[i] = ror32(tt02[i], count_v1) & 0xffffffff
-
-    n0 = (count_v2 + 2) & 7
-
-    pad = bytearray(4)
-    seed = bytes([0xfa, 0x45, 0x61, 0xd7])
-    for i in range(4):
-        v = int.from_bytes(bytes([seed[i], seed[i]]), 'little')
-        v = v >> n0
-        pad[i] = v & 0xff
-
-    count_v2 = count_v2 & 0xff
-    init_value = [
-        ror32(0x7aba4fc8, count_v2), ror32(0x67166507, count_v2),
-        ror32(0x6403fa00, count_v2), ror32(0x340f512f, count_v2),
-        ror32(984304912, count_v2), ror32(3005047866, count_v2),
-        ror32(2874125293, count_v2), ror32(2152413264, count_v2)
-    ]
-
-    data = query_sm3 + body_md5_bytes + ts_bytes + pad + bytes.fromhex(' 00 00 00 00 00 00 01 a0')
-    di = [0] * (len(data) // 4)
-    for i in range(len(data) // 4):
-        di[i] = int.from_bytes(data[i * 4:i * 4 + 4], "big")
-
-    di0 = di[0]
-    for i in range(112):
-        di1, di14 = di[i + 1], di[i + 14]
-        r_di1 = rol(di1, 14) ^ rol(di1, 25) ^ (di1 >> 3)
-        r_di2 = rol(di14, 13) ^ rol(di14, 15) ^ (di14 >> 10)
-        di0 = di0 + di[i + 9] + r_di1 + r_di2
-        di.append(di0 & 0xffffffff)
-        di0 = di1
-
-    if iv_v0 == 5:
-        v_j = branch0_xor(init_value, iv_v1, di, tt03, 100, 2, 0, 3, 5, 4, 6, 7, 2, 1, 5)
-    elif iv_v0 == 4:
-        v_j = branch0_xor(init_value, iv_v1, di, tt03, 96, 0, 5, 6, 7, 3, 1, 2, 5, 4, 4)
-    elif iv_v0 == 3:
-        v_j = branch0_xor(init_value, iv_v1, di, tt03, 99, 3, 6, 2, 4, 5, 1, 0, 0, 7, 6)
-    elif iv_v0 == 2:
-        v_j = branch0_xor(init_value, iv_v1, di, tt03, 96, 7, 6, 2, 1, 4, 0, 5, 4, 3, 5)
-    elif iv_v0 == 1:
-        v_j = branch0_xor(init_value, iv_v1, di, tt03, 96, 0, 6, 7, 5, 3, 2, 1, 5, 4, 4)
-    elif iv_v0 == 0:
-        v_j = branch0_xor(init_value, iv_v1, di, tt03, 101, 5, 7, 6, 3, 2, 1, 0, 5, 4, 3)
-
-    ret = bytearray(32)
-    for i in range(8):
-        ret[i * 4:i * 4 + 4] = ((v_j[i] + init_value[i]) & 0xffffffff).to_bytes(4, 'big')
-
-    ret = bxor(ret[:16], ret[16:])
-    sum = sum_md5(ret)
-    ret += sum.to_bytes(4, "little")
-    return ret
-
-def swap_v0(src, src_xor, tt2, table_f, order1, typ=None):
-    da0 = [0] * 8
-    ha0 = src_xor[:]
-    for i in range(8):
-        da0[i] = src[order1[i]] ^ src_xor[i]
-
-    for round in range(10):
-        rr_0 = r00(ha0[0], ha0[1], ha0[2], ha0[3], ha0[4], ha0[5], ha0[6], ha0[7], 0, table_f)
-        rr_1 = r00(ha0[1], ha0[2], ha0[3], ha0[4], ha0[5], ha0[6], ha0[7], ha0[0], 0, table_f)
-        rr_2 = r00(ha0[2], ha0[3], ha0[4], ha0[5], ha0[6], ha0[7], ha0[0], ha0[1], 0, table_f)
-        rr_3 = r00(ha0[3], ha0[4], ha0[5], ha0[6], ha0[7], ha0[0], ha0[1], ha0[2], 0, table_f)
-        rr_4 = r00(ha0[4], ha0[5], ha0[6], ha0[7], ha0[0], ha0[1], ha0[2], ha0[3], 0, table_f)
-        rr_5 = r00(ha0[5], ha0[6], ha0[7], ha0[0], ha0[1], ha0[2], ha0[3], ha0[4], 0, table_f)
-        rr_6 = r00(ha0[6], ha0[7], ha0[0], ha0[1], ha0[2], ha0[3], ha0[4], ha0[5], 0, table_f)
-        rr_7 = r00(ha0[7], ha0[0], ha0[1], ha0[2], ha0[3], ha0[4], ha0[5], ha0[6], 0, table_f)
-        rr_7 = rr_7 ^ tt2[round + 1]
-
-        d0, d1, d2, d3, d4, d5, d6, d7 = da0[0], da0[1], da0[2], da0[3], da0[4], da0[5], da0[6], da0[7]
-
-        da0[0] = r00(d0, d1, d2, d3, d4, d5, d6, d7, rr_0, table_f)
-        da0[1] = r00(d1, d2, d3, d4, d5, d6, d7, d0, rr_1, table_f)  # 0xd0a489b35ba678e8
-        da0[2] = r00(d2, d3, d4, d5, d6, d7, d0, d1, rr_2, table_f)  # 0x3be5b7f9cfd44654
-        da0[3] = r00(d3, d4, d5, d6, d7, d0, d1, d2, rr_3, table_f)
-        da0[4] = r00(d4, d5, d6, d7, d0, d1, d2, d3, rr_4, table_f)
-        da0[5] = r00(d5, d6, d7, d0, d1, d2, d3, d4, rr_5, table_f)
-        da0[6] = r00(d6, d7, d0, d1, d2, d3, d4, d5, rr_6, table_f)
-        da0[7] = r00(d7, d0, d1, d2, d3, d4, d5, d6, rr_7, table_f)
-
-        ha0[0], ha0[1], ha0[2], ha0[3], ha0[4], ha0[5], ha0[6], ha0[7] = rr_0, rr_1, rr_2, rr_3, rr_4, rr_5, rr_6, rr_7
-
-    if typ is None:
-        src[0] = da0[0] ^ src_xor[0] ^ src[0]
-        src[1] = da0[7] ^ src_xor[1] ^ src[1]
-        src[2] = da0[6] ^ src_xor[2] ^ src[2]
-        src[3] = da0[5] ^ src_xor[3] ^ src[3]
-        src[4] = da0[4] ^ src_xor[4] ^ src[4]
-        src[5] = da0[3] ^ src_xor[5] ^ src[5]
-        src[6] = da0[2] ^ src_xor[6] ^ src[6]
-        src[7] = da0[1] ^ src_xor[7] ^ src[7]
-    else:
-        src[0] = da0[7] ^ typ[1]
-        src[1] = da0[6] ^ typ[2]
-        src[2] = da0[5] ^ typ[3]
-        src[3] = da0[4] ^ typ[4]
-        src[4] = da0[3] ^ typ[5]
-        src[5] = da0[2] ^ typ[6]
-        src[6] = da0[1] ^ typ[7] ^ src[7]
-        src[7] = da0[0] ^ typ[0]
-    return src
-
-def branch_1(iv_v0, khronos, query_sm3, body_md5_bytes, ts_bytes):
-    tt1 = [0x808a9c79, 0xf079807e, 0xbadf79c5, 0xa785d3ff, 0x82d8438c]
-    iv_v1 = tt1[iv_v0]
-
-    c_v1 = (iv_v1 + khronos) & 0xff
-    c_v1 = ror(khronos, c_v1)
-
-    orders = bytes.fromhex('''05 07 01 02 04 00 06 03 00 05 02 04 01 03 07 06
-    05 07 02 04 01 06 03 00 03 00 02 04 06 07 01 05
-    04 05 00 03 06 02 01 07 00 00 00 00 00 00 00 00''')
-
-    order1 = orders[iv_v0 * 8:iv_v0 * 8 + 8]
-
-    iv_v1 = (iv_v1 + khronos + 1) & 63
-    tt1 = [0x87aeea5dab37cd6b, 0x7ff48becb4f54087, 0xb0724c06706bbd5d, 0x1fe5dfb1143e328d,
-           0x1a2331d00af4f1f2, 0xcaff7131bb1e71ba, 0x33385e1042752218, 0xff01ed65d4a441fb,
-           0xadb1ec8828c80e8, 0x62475d12f4e06fe7, 0xbd0b238da4fe72]
-
-    tt2 = [0] * 11
-    for i in range(0, 11):
-        tt2[i] = ror(tt1[i], iv_v1)
-
-    to_sign = bytearray(query_sm3 + body_md5_bytes + ts_bytes + bytes([0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
-
-    src = [0] * (len(to_sign) // 8)
-    for i in range(len(to_sign) // 8):
-        src[i] = int.from_bytes(to_sign[i * 8:i * 8 + 8], 'big')
-
-    src_xor = [c_v1, c_v1, c_v1, c_v1, c_v1, c_v1, c_v1, c_v1]
-
-    table_f = get_branch_1_table_f(iv_v0)
-    swap = swap_v0(src, src_xor, tt2, table_f, order1)
-    data = [0] * 8
-    data[7] = 416
-
-    src_xor = [swap[4], swap[3], swap[2], swap[1], swap[0], swap[7], swap[6], swap[5]]
-    swap = swap_v0(data, src_xor, tt2, table_f, order1, swap)
-
-    ret = bytearray(32)
-    n = 0
-    for i in range(7, -1, -1):
-        pp = swap[i].to_bytes(8, "little")
-        ret[n + 0], ret[n + 1], ret[n + 2], ret[n + 3] = pp[1], pp[3], pp[5], pp[6]
-        n += 4
-
-    for i in range(16):
-        ret[i] ^= ret[i + 16]
-    ret = ret[:16]
-    sum = sum_md5(ret)
-    ret += sum.to_bytes(4, "little")
-    return ret
-
-def r00(r0, r1, r2, r3, r4, r5, r6, r7, tt, table_f, v=0):
-    x = table_f(8 * (r0 >> 56))
-    r1 = (r1 >> 45) & 2040
-
-    if tt > 0:
-        x = x ^ tt
-    x = x ^ table_f(r1 + 2048)
-
-    r2 = (r2 >> 37) & 2040
-    x = x ^ table_f(r2 + 4096)
-
-    r3 = (r3 >> 29) & 2040
-    x = x ^ table_f(r3 + 6144)
-
-    r4 = (r4 >> 21) & 2040
-    x = x ^ table_f(r4 + 8192)
-
-    r5 = (r5 >> 13) & 2040
-    x = x ^ table_f(r5 + 10240)
-
-    r6 = (r6 >> 8) & 255
-    x = x ^ table_f(8 * r6 + 12288)
-
-    r7 = r7 & 255
-    x = x ^ table_f(8 * r7 + 14336)
-
-    return x
-
-branch_2_orders = bytes.fromhex('''
-    0f 07 04 00 09 08 03 0a 06 0b 05 0d 0e 01 0c 02 0f 05 08 0c 00 09 02 01 03 07 0e 06 0b 0a 0d 04 06 05 00 07 0c 00 0a 04 08 0f 01 0b 0d 09 02 0e 06 0b 02 05 04 03 08 01 01 07 0a 00 0d 0c 09 0e
-    0d 07 0e 0f 0b 02 08 03 0c 05 09 01 00 04 06 0a 0d 09 02 06 0f 0b 0a 04 08 07 00 0c 05 03 01 0e 0c 09 0f 07 06 0f 03 0e 02 0d 04 05 01 0b 0a 00 0c 05 0a 09 0e 08 02 04 04 07 03 0f 01 06 0b 00
-    0b 0f 04 08 02 0a 07 00 09 0d 06 01 0e 03 05 0c 0b 06 0a 05 08 02 0c 03 07 0f 0e 09 0d 00 01 04 09 06 08 0f 05 08 00 04 0a 0b 03 0d 01 02 0c 0e 09 0d 0c 06 04 07 0a 03 03 0f 00 08 01 05 02 0e
-    01 00 0d 0f 09 0a 0b 0e 04 02 08 07 03 06 0c 05 01 08 0a 0c 0f 09 05 06 0b 00 03 04 02 0e 07 0d 04 08 0f 00 0c 0f 0e 0d 0a 01 06 02 07 09 05 03 04 02 05 08 0d 0b 0a 06 06 00 0e 0f 07 0c 09 03
-    0a 08 04 0f 00 0b 01 06 0d 0c 07 09 03 0e 05 02 0a 07 0b 05 0f 00 02 0e 01 08 03 0d 0c 06 09 04 0d 07 0f 08 05 0f 06 04 0b 0a 0e 0c 09 00 02 03 0d 0c 02 07 04 01 0b 0e 0e 08 06 0f 09 05 00 03
-    ''')
-
-def branch_2(iv, khronos, query_sm3, body_md5_bytes, ts_bytes):
-    n0 = (iv & 15 - 2) * 86
-    iv_v0 = (n0 >> 15 & 0xff) + (n0 >> 8 & 0xff)
-
-    t001 = [0x8980f29b, 0xeb549c7f, 0xb08726db, 0xd40cb5e6, 0xe8f559e4]
-
-    n1 = t001[iv_v0]
-    count_v1 = (n1 + khronos + 1) & 0xff
-    count_v2 = (n1 + khronos) & 0xffffffff
-
-    n0 = (count_v2 + 5) & 7
-
-    pad = bytearray(8)
-    seed = bytes([0x84, 0x96, 0x77, 0x9d, 0xd4, 0x15, 0x0b, 0xf8])
-    for i in range(8):
-        v = int.from_bytes(bytes([seed[i], seed[i]]), 'little')
-        v = v >> n0
-        pad[i] = v & 0xff
-
-    data = query_sm3 + body_md5_bytes + ts_bytes + pad + bytes.fromhex('a0 01 00 00')
-
-    idx = iv_v0 << 6
-    ret = md5sum_v3(data, count_v2, branch_2_orders[idx:idx + 64], count_v1)
-
-    return ret
-
-def branch0_xor(data, base, di, tt03, round, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10):
-    d = data[:]
-
-    for i in range(round):
-        offset = base + i
-        n0 = di[offset & 127]
-
-        n1 = ((d[x3] ^ d[x4]) & d[x1]) ^ d[x3]
-
-        n2 = rol(d[x1], 26) ^ rol(d[x1], 21) ^ rol(d[x1], 7)
-        offset = offset & 63
-        n3 = tt03[offset]
-
-        n4 = (n0 + n1 + n2 + n3 + d[x5]) & 0xffffffff
-
-        n5 = rol(d[x2], 30) ^ rol(d[x2], 19) ^ rol(d[x2], 10)
-        n6 = (d[x2] & d[x6]) | ((d[x2] | d[x6]) & d[x7])
-        n7 = n5 + n6
-
-        o = d[x9]
-        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7] = d[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6]
-        d[x10] = (n7 + n4) & 0xffffffff
-        d[x8] = (o + n4) & 0xffffffff
-    return d
-
-branch_1_table = None
-
-def get_branch_1_table_f(iv_v0):
-    global branch_1_table
-    if branch_1_table is None:
-        branch_1_table = _branch_one_bytes()
-
-    table = branch_1_table[iv_v0 << 14:]
-    def table_f(x):
-        return int.from_bytes(table[x:x + 8], 'little')
-    return table_f
-
-def _varint(value: int) -> bytes:
-    value = int(value)
-    if value < 0:
-        value &= (1 << 64) - 1
-    result = bytearray()
-    while value > 0x7F:
-        result.append((value & 0x7F) | 0x80)
-        value >>= 7
-    result.append(value)
-    return bytes(result)
-
-def _sint(value: int, bits: int) -> int:
-    # 正式 protobuf 编码规则：正数不先截断到有符号范围；
-    # 这对 Medusa.rand 等可能大于 2**31 的 sint32 字段很重要。
-    value = int(value)
-    return (value << 1) if value >= 0 else (value << 1) ^ (~0)
-
-def _proto_field(field: int, value: Any, kind: str) -> bytes:
-    if value in (None, "", b"", 0, 0.0, False):
-        return b""
-    if kind == "sint32":
-        return _varint((field << 3) | 0) + _varint(_sint(int(value), 32))
-    if kind == "sint64":
-        return _varint((field << 3) | 0) + _varint(_sint(int(value), 64))
-    if kind == "float":
-        return _varint((field << 3) | 5) + struct.pack("<f", float(value))
-    if kind == "bytes":
-        raw = bytes(value)
-    elif kind == "string":
-        raw = str(value).encode("utf-8")
-    elif kind == "message":
-        raw = bytes(value)
-    else:
-        raise ValueError(f"unknown protobuf field kind: {kind}")
-    return _varint((field << 3) | 2) + _varint(len(raw)) + raw
-
-def _proto(fields: list[tuple[int, Any, str]]) -> bytes:
-    return b"".join(_proto_field(field, value, kind) for field, value, kind in fields)
-
-def _encode_request() -> bytes:
-    return _proto([
-        (1, 111, "sint32"),
-        (2, 10, "sint32"),
-        (3, 694367, "sint32"),
-        (5, 586952199, "sint32"),
-    ])
-
-def _encode_device(device: Mapping[str, Any]) -> bytes:
-    fields = [
-        (1, device.get("d1"), "sint32"), (2, device.get("collect_stat"), "sint32"),
-        (3, device.get("aid"), "string"), (4, device.get("device_id"), "string"),
-        (5, device.get("sec_device_token"), "string"), (6, device.get("app_version"), "string"),
-        (7, device.get("battery"), "sint32"), (8, device.get("battery2"), "sint32"),
-        (9, device.get("battery_health"), "sint32"), (10, device.get("battery_changed"), "sint32"),
-        (11, device.get("network"), "string"), (12, device.get("tz"), "string"),
-        (13, device.get("lan"), "string"), (14, device.get("cpu"), "sint32"),
-        (15, device.get("resolution"), "string"), (16, device.get("sdcard"), "float"),
-        (17, device.get("sdcard_used"), "float"), (18, device.get("memory"), "float"),
-        (19, device.get("memory2"), "float"), (20, device.get("data"), "float"),
-        (21, device.get("data_used"), "float"), (22, device.get("os_version"), "string"),
-        (23, device.get("brightness"), "sint32"), (24, device.get("volume"), "sint32"),
-        (25, device.get("ts"), "sint64"), (26, device.get("ts2"), "sint64"),
-        (27, device.get("ts3"), "sint64"), (28, device.get("ts4"), "sint64"),
-        (29, device.get("usb"), "sint32"), (30, device.get("hw_version"), "string"),
-        (31, device.get("brand"), "string"), (32, device.get("board"), "string"),
-        (33, device.get("product_name"), "string"), (34, device.get("product_device"), "string"),
-        (35, device.get("product_manufacturer"), "string"), (36, device.get("hardware"), "string"),
-        (38, device.get("unknown38"), "sint32"), (40, device.get("unknown40"), "sint32"),
-    ]
-    return _proto(fields)
-
-def _encode_env(env: Mapping[str, Any]) -> bytes:
-    fields = [
-        (1, env.get("launch_time"), "sint32"), (2, env.get("unknown2"), "sint32"),
-        (3, env.get("unknown3"), "sint32"), (5, env.get("unknown5"), "sint32"),
-        (6, env.get("version"), "string"), (7, env.get("pid"), "sint32"),
-        (12, _encode_device(env.get("device") or {}), "message"),
-        (13, _proto([
-            (1, (env.get("report") or {}).get("time"), "sint64"),
-            (2, (env.get("report") or {}).get("state"), "sint32"),
-            (4, (env.get("report") or {}).get("code"), "sint32"),
-            (5, (env.get("report") or {}).get("times"), "sint32"),
-            (6, (env.get("report") or {}).get("unknown6"), "sint32"),
-        ]), "message"),
-        (14, env.get("app_version"), "string"),
-        (15, env.get("unknown15"), "sint32"), (16, env.get("unknown16"), "sint32"),
-        (18, env.get("unknown18"), "sint32"), (19, env.get("unknown19"), "sint32"),
-        (20, env.get("unknown20"), "sint32"), (21, env.get("unknown21"), "sint32"),
-    ]
-    return _proto(fields)
-
-def _encode_medusa(values: Mapping[str, Any]) -> bytes:
-    return _proto([
-        (1, values.get("magic"), "bytes"), (2, values.get("version"), "sint32"),
-        (3, values.get("rand"), "sint32"), (4, values.get("ms_app_id"), "string"),
-        (5, values.get("device_id"), "string"), (6, values.get("license_id"), "string"),
-        (7, values.get("app_version"), "string"), (8, values.get("sdk_version_str"), "string"),
-        (9, values.get("sdk_version"), "sint32"), (10, values.get("xg_seed_bytes"), "bytes"),
-        (12, values.get("time"), "sint32"), (13, values.get("query_body_ts_hash"), "bytes"),
-        (14, values.get("query_sm3"), "bytes"), (15, _encode_request(), "message"),
-        (16, values.get("sec_device_token"), "string"), (17, values.get("time2"), "sint32"),
-        (18, values.get("lanusk_hash"), "bytes"), (19, values.get("query_body_hash_sm3"), "bytes"),
-        (20, values.get("psk_version"), "string"), (21, values.get("call_type"), "sint32"),
-        (23, _encode_env(values.get("env") or {}), "message"),
-        (24, values.get("unknown24"), "string"), (26, values.get("original"), "string"),
-    ])
-
-def _json_body_md5(data: Any, data_type: str | None = None) -> str:
-    if not data:
-        return ""
-    if isinstance(data, str):
-        raw = data.encode("utf-8")
-    elif isinstance(data, bytes):
-        raw = data
-    elif data_type == "application/json; charset=UTF-8":
-        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    else:
-        raw = urlencode(data).encode("utf-8")
-    return hashlib.md5(raw).hexdigest().upper()
-
-def _url_encode(value: Mapping[str, Any]) -> str:
-    return urlencode(value).replace("+", "%20").replace("%2A", "*")
-
-def _get_params_encrypturl(url: str, params: Mapping[str, Any], devices: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-    result = dict(params)
-    for key, value in devices.items():
-        if key in result:
-            result[key] = value
-        elif key == "device_id" and "did" in result:
-            result["did"] = value
-    result["ts"] = int(time.time())
-    result["_rticket"] = int(time.time() * 1000)
-    return url.split("?", 1)[0] + "?" + _url_encode(result), result
-
-def _xg_rc4(data: bytes, key: bytes) -> bytearray:
-    table = list(range(256))
-    j = 0
-    for i in range(256):
-        j = (j + table[i] + key[i % len(key)]) % 256
-        table[i] = table[j]
-    i = j = 0
-    result = bytearray(len(data))
-    for index, value in enumerate(data):
-        i = (i + 1) & 0xFF
-        x = table[i]
-        j = (j + x) & 0xFF
-        y = table[j]
-        # 保持正式基线的 RC4 变体：这里只覆盖 S[i]，不交换 S[j]。
-        table[i] = y
-        result[index] = value ^ table[(y + y) & 0xFF]
-    return result
-
-def _reverse_bits(value: int) -> int:
-    return int(f"{value:08b}"[::-1], 2)
-
-def _encrypt_gorgon(body: Any, query: str, khronos: int, xg_rand: int, data_type: str) -> str:
-    body_md5 = _json_body_md5(body, data_type).lower() if body else ""
-    data = bytearray(hashlib.md5(query.encode()).digest()[:4])
-    data += bytes.fromhex(body_md5)[:4] if body_md5 else b"\0\0\0\0"
-    data += b"\0\0\0\0" + (67503104).to_bytes(4, "little") + khronos.to_bytes(4, "big")
-    key = bytes((0x4A, 320 & 0xFF, 0x16, (xg_rand >> 8) & 0xFF, 0x47, 0x6C, 1, xg_rand & 0xFF))
-    result = _xg_rc4(data, key)
-    for index, value in enumerate(result):
-        value = ((value >> 4) | (value << 4)) & 0xFF
-        following = result[index + 1] if index + 1 < len(result) else result[0]
-        result[index] = (~(_reverse_bits(following ^ value) ^ 20)) & 0xFF
-    return (b"\x84\x04" + xg_rand.to_bytes(2, "little") + (320).to_bytes(2, "little") + result).hex()
-
-def _ror64(value: int, count: int) -> int:
-    count %= 64
-    return ((value >> count) | (value << (64 - count))) & 0xFFFFFFFFFFFFFFFF
-
-def _encrypt_helios(khronos: int, rand_value: int = 0) -> str:
-    value = rand_value or random.randint(0, 0xFFFFFFFF)
-    seed = value.to_bytes(4, "little") + b"8662"
-    digest = hashlib.md5(seed).digest()
-    keys = b"".join(f"{item:02x}".encode() for item in digest)
-    table = [int.from_bytes(keys[:8], "little")]
-    words = [int.from_bytes(keys[i:i + 8], "little") for i in range(0, 32, 8)]
-    first, second = words[0], words[1]
-    words = words[2:]
-    for index in range(0x22):
-        value2 = _ror64(second, 8)
-        value2 = (value2 + first) & 0xFFFFFFFFFFFFFFFF
-        value2 = (value2 ^ index) & 0xFFFFFFFFFFFFFFFF
-        words.append(value2)
-        value2 ^= _ror64(first, 61)
-        value2 &= 0xFFFFFFFFFFFFFFFF
-        table.append(value2)
-        first, second = value2, words.pop(0)
-    raw = (f"{khronos}-1588093228-8662").encode()
-    pad = 16 - len(raw) % 16
-    raw += bytes([pad]) * pad
-    output = bytearray()
-    for offset in range(0, len(raw), 16):
-        left = int.from_bytes(raw[offset:offset + 8], "little")
-        right = int.from_bytes(raw[offset + 8:offset + 16], "little")
-        for index in range(0x22):
-            right = (table[index] ^ (left + _ror64(right, 8))) & 0xFFFFFFFFFFFFFFFF
-            left = (right ^ _ror64(left, 61)) & 0xFFFFFFFFFFFFFFFF
-        output += left.to_bytes(8, "little") + right.to_bytes(8, "little")
-    return base64.b64encode(value.to_bytes(4, "little") + output).decode()
-
-def _gen_medusa_proto(url: str, url_params: Mapping[str, Any], devices: Mapping[str, Any], data: Any, khronos: int, data_type: str) -> tuple[bytes, bytes, bytes]:
-    body_md5 = _json_body_md5(data, data_type).lower() if data else ""
-    body_md5_bytes = bytes.fromhex(body_md5) if body_md5 else bytes(16)
-    ts_bytes = khronos.to_bytes(4, "little")
-    query = url.split("?", 1)[1] if "?" in url else ""
-    query_sm3 = SM3(query).digest()
-    query_body_hash = SM3(query.encode() + body_md5_bytes + b"none").digest()
-    device_id = str(devices.get("device_id", url_params.get("device_id", url_params.get("did", ""))))
-    version_name = str(devices.get("version_name", url_params.get("version_name", "7.1.3.32")))
-    device_model = str(devices.get("device_model", url_params.get("device_type", "")))
-    brand = str(devices.get("device_brand", url_params.get("device_brand", "")))
-    sec_device_token = str(devices.get("sec_device_token") or "")
-    device_sec_device_token = str(devices.get("device_sec_device_token") or "")
-    proto_rand = random.randint(0, 0xFFFFFFFF)
-    launch_time = random.randint(100, 120)
-    process_id = random.randint(10001, 12000)
-    # 这些字段是正式签名实现中的固定环境采样值，不是用户设备标识。
-    report_ts = 1728388016635
-    report_time = int(time.time())
-    device = {
-        "d1": 1, "collect_stat": 2, "aid": "8662", "device_id": device_id,
-        "sec_device_token": device_sec_device_token,
-        "app_version": "!noperm!", "battery": -888888, "battery2": -888888,
-        "battery_health": 3, "battery_changed": -888888, "network": "!notset!",
-        "tz": "Asia/Shanghai,8", "lan": "zh_CN", "cpu": 4,
-        "sdcard": 255.24993896484375, "sdcard_used": 35.58599090576172,
-        "memory": 3.467449188232422, "memory2": 3.467449188232422,
-        "data": 255.1754913330078, "data_used": 42.17544174194336,
-        "os_version": str(devices.get("os_version", url_params.get("os_version", ""))),
-        "brightness": 41, "volume": 36, "ts": report_ts, "ts2": report_ts,
-        "ts3": report_ts, "ts4": report_ts + 2, "usb": -1, "hw_version": device_model,
-        "brand": brand, "board": device_model, "product_name": device_model,
-        "product_device": str(devices.get("device_manufacturer", brand)),
-        "product_manufacturer": brand, "hardware": brand, "unknown38": 31,
-    }
-    env = {
-        "launch_time": launch_time, "unknown2": 146331399,
-        "unknown3": 146331396, "unknown5": 7, "version": "v04.06.04.03-bugfix",
-        "pid": process_id, "device": device,
-        "report": {"time": report_time, "state": -2, "code": 200, "times": 0, "unknown6": 0},
-        "app_version": version_name,
-    }
-    values = {
-        "magic": b"\xf7\xe8_\xfa\xd7\xd7\xdc;\xd6*\xc8pW\xcfa\x18",
-        "version": 3, "rand": proto_rand, "ms_app_id": "8662",
-        "device_id": device_id, "license_id": "1588093228", "app_version": version_name,
-        "sdk_version_str": "v04.06.04-ml-android", "sdk_version": 67503104,
-        "xg_seed_bytes": (320).to_bytes(8, "little"), "time": khronos,
-        "query_body_ts_hash": hash_f13(query_sm3, body_md5_bytes, ts_bytes, khronos),
-        "query_sm3": query_sm3[:6], "sec_device_token": sec_device_token, "time2": khronos,
-        "lanusk_hash": b"", "query_body_hash_sm3": query_body_hash, "psk_version": "none",
-        "call_type": 312, "env": env,
-        "unknown24": '{"cmr":16777216,"cmr2":16777216,"un_h":1879194040,"vpn":0,"kd":0,"fkd":3672518972,"pd":-1872573247,"dyn":"","do":0,"tk":true}',
-    }
-    return _encode_medusa(values), query_sm3, hash_f13(query_sm3, body_md5_bytes, ts_bytes, khronos)
-
-def _xmxor_two(data: bytes, key: bytes) -> bytearray:
-    encoded = bytearray(len(data))
-    for index, value in enumerate(data):
-        position = (index * 4) & 28
-        d0, d1 = key[position], key[position + 1]
-        d2 = (rl8(value, 4) + d0) ^ d1
-        d2 = rl8((~d2) & 0xFF, 3)
-        d2 = ((d2 + d1) & 0xFF) ^ d0
-        encoded[-index - 1] = (~d2) & 0xFF
-    return encoded
-
-def _xmxor(data: bytes, key: bytes) -> bytearray:
-    value = _xmxor_two(data, key)
-    last_flag = value[-1] ^ value[-2]
-    data0 = value[0]
-    value[0] = (~last_flag + value[0]) & 0xFF
-    value[1] = ((value[0] ^ value[-1] ^ 254) + value[1]) & 0xFF
-    value[2] = (value[2] + ((last_flag - data0) ^ rl8(value[1], 3) ^ 2)) & 0xFF
-    for index in range(len(value) - 4):
-        temp = rl8(value[index + 2], 3) ^ value[index + 1] ^ (index + 3)
-        value[index + 3] = (~temp + value[index + 3]) & 0xFF
-    value[-1] ^= value[-2]
-    value[0] = ((value[0] ^ value[1]) + sum(value[1:])) & 0xFF
-    return value
-
-def _gen_medusa(url: str, url_params: Mapping[str, Any], devices: Mapping[str, Any], data: Any, khronos: int, data_type: str) -> str:
-    config_key = b"\xf1Y3vvn\xa9\x8d4\xf3\x1b\x05z\x9d[\xe4"
-    config_iv = b"\x1f\xe1\t\xa4\x12R\x83\xf4\x18\xde\x9e\x05\x1a\x96\x9e\x12"
-    sign_key = b"\x8e\xbd\xfa8\x06\xec\xc5\xce\xe7\x94#\xe6\x02\x9e\xd8%@\xbc\"\x18\xbb~\xae\xf7\x1c\xb6\x91\xf7\xaa\x8a\xa2\xf5"
-    proto, query_sm3, body_sm3 = _gen_medusa_proto(url, url_params, devices, data, khronos, data_type)
-    hash_rand = random.randint(0, 0xFFFFFFFF)
-    xm_rand = random.randint(0, 0xFFFFFFFF)
-    key, seed = get_key_hash(sign_key, hash_rand)
-    mixed = _xmxor(proto, key)
-    mixed = (320).to_bytes(8, "little") + mixed
-    mixed = bytearray(mixed[::-1])
-    for index in range(len(mixed)):
-        mixed[index] ^= seed[~index & 3]
-    hash_bytes = hash_rand.to_bytes(4, "little")
-    check_bit = ((query_sm3[0] & 63) << 14) | 0x18000001 | ((body_sm3[0] & 63) << 8)
-    mixed = b"\x35" + xm_rand.to_bytes(4, "little") + check_bit.to_bytes(4, "little") + mixed + hash_bytes[2:]
-    mixed = AES_V3(config_key, khronos).encrypt(mixed, config_iv)
-    version = bytes.fromhex("03 00 00 00 f7 e8 5f fa d7 d7 dc 3b d6 2a c8 70 57 cf 61 18")
-    version_or = b"".join((int.from_bytes(version[i:i + 4], "little") ^ khronos).to_bytes(4, "little") for i in range(0, 20, 4))
-    return base64.b64encode(version_or + hash_bytes[:2] + (256).to_bytes(2, "little") + mixed).decode()
-
-def _core_sixgod(url: str, params: Mapping[str, Any], devices: Mapping[str, Any], data: Any, header: Mapping[str, Any]) -> tuple[dict[str, str], str]:
-    data_type = str(header.get("content-type", header.get("Content-Type", "")))
-    xg_rand = random.randint(0, 0xFFFF)
-    encrypted_url, url_params = _get_params_encrypturl(url, params, devices)
-    khronos = int(time.time())
-    encoded_query = _url_encode(url_params)
-    values = {
-        "khronos": str(khronos),
-        "ladon": base64.b64encode(khronos.to_bytes(4, "big")).decode(),
-        "argus": base64.b64encode(khronos.to_bytes(4, "little")).decode(),
-        "gorgon": _encrypt_gorgon(data, encoded_query, khronos, xg_rand, data_type),
-        "helios": _encrypt_helios(khronos, 0),
-        "medusa": _gen_medusa(encrypted_url, url_params, devices, data, khronos, data_type),
-    }
-    signs = {
-        "x-ladon": values["ladon"], "x-khronos": values["khronos"],
-        "x-argus": values["argus"], "x-gorgon": values["gorgon"],
-        "x-helios": values["helios"], "x-medusa": values["medusa"],
-    }
-    if data:
-        signs["x-ss-stub"] = _json_body_md5(data, data_type)
-    result_headers = {str(key).lower(): str(value) for key, value in header.items()}
-    result_headers.update(signs)
-    if devices.get("ua"):
-        result_headers["user-agent"] = str(devices["ua"])
-    result_headers["x-tt-dt"] = str(devices.get("x_tt_dt", ""))
-    return result_headers, encrypted_url
-
-def _device_config(config: Mapping[str, Any]) -> dict[str, str]:
-    device_id = _text(config.get("device_id"))
-    install_id = _text(config.get("install_id"))
-    if not device_id or not install_id:
-        raise HongguoPluginError("缺少红果 device_id/install_id 配置")
-    return {
-        "device_id": device_id, "iid": install_id, "install_id": install_id,
-        "device_brand": "Redmi", "device_model": "25053RT47C", "device_type": "25053RT47C",
-        "device_manufacturer": "Xiaomi", "os_version": "16", "version_name": "7.1.3.32",
-        "x_tt_dt": _text(config.get("x_tt_dt")),
-        "sec_device_token": _text(config.get("sec_device_token")),
-        "device_sec_device_token": _text(config.get("device_sec_device_token")),
-        "ua": APP_UA,
-    }
-
-
-def _dir_devices():
-    """目录接口用的完整匿名设备身份（不登录、不消耗取流额度）。"""
-    dev = {"device_id": "", "install_id": ""}
-    try:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hongguo_device.json")
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        dev["device_id"] = _text(data.get("device_id"))
-        dev["install_id"] = _text(data.get("install_id") or data.get("iid"))
-    except Exception:
-        pass
-    if not dev["device_id"].isdigit():
-        dev["device_id"] = "1349686750951279768"
-    if not dev["install_id"].isdigit():
-        dev["install_id"] = "1523130344896607188"
-    devices = dict(dev)
-    devices.update({
-        "device_brand": "Redmi", "device_model": "25053RT47C", "device_type": "25053RT47C",
-        "device_manufacturer": "Xiaomi", "os_version": "16", "version_name": "7.1.3.32",
-        "ua": APP_UA,
-    })
-    return devices
-
-
-_DIR_CACHE = {}
-_DIR_TTL = 600
-
-
-def _directory_episodes(sid, expected=0):
-    """官网详情只给 3 个试看 ID 时，用 App 匿名签名从目录接口取完整分集。
-
-    对齐 hongguoTV v0.16.24 EpisodeDirectory：GET /reading/bookapi/directory/all_items/v/，
-    code=0 + item_data_list 全数字无重复，数量不少于期望值。失败返回空列表，调用方保持原数据。
-    """
-    # 后台预热线程禁止发补全请求：首页/分类会并发预热 6 个剧，
-    # 每个剧的分季探测又是 12 路线程池，叠加 10s 超时会把软件线程池撑满卡死。
-    if threading.current_thread().name == "hg-prefetch":
-        return []
-    sid = _text(sid)
-    if not sid.isdigit():
-        return []
-    _hit = _DIR_CACHE.get(sid)
-    if _hit and time.time() - _hit[0] < _DIR_TTL:
-        return _hit[1]
-    try:
-        expected = int(expected or 0)
-    except (TypeError, ValueError):
-        expected = 0
-    devices = _dir_devices()
-    params = {
-        "iid": devices["install_id"], "device_id": devices["device_id"], "ac": "wifi",
-        "channel": "update_64", "aid": "8662", "app_name": "novelread",
-        "version_code": "71332", "version_name": "7.1.3.32", "device_platform": "android",
-        "os": "android", "ssmix": "a", "device_type": "25053RT47C", "device_brand": "Redmi",
-        "language": "zh", "os_api": "36", "os_version": "16", "manifest_version_code": "71332",
-        "resolution": "1280*2772", "dpi": "520", "update_version_code": "71332",
-        "host_abi": "arm64-v8a", "dragon_device_type": "phone", "pv_player": "71332",
-        "compliance_status": "0", "need_personal_recommend": "1", "player_so_load": "1",
-        "is_android_pad_screen": "0",
-        "book_id": sid, "need_version": "true",
-    }
-    headers = {
-        "User-Agent": APP_UA, "Accept": "application/json; charset=utf-8,application/x-protobuf",
-        "sdk-version": "2", "x-ss-req-ticket": str(int(time.time() * 1000)),
-    }
-    try:
-        signed_headers, signed_url = _core_sixgod(
-            _HG_API_HOST + "/reading/bookapi/directory/all_items/v/", params, devices, None, headers)
-        sess = requests.Session()
-        sess.trust_env = False
-        resp = sess.get(signed_url, headers=signed_headers, timeout=3)
-        j = _json_response(resp)
-        try:
-            _code = int(j.get("code", j.get("Code", -1)))
-        except (TypeError, ValueError):
-            _code = -1
-        if _code != 0:
-            return []
-        data = j.get("data") or {}
-        rows = data.get("item_data_list") or []
-        ids = [_text(x.get("item_id")) for x in rows if isinstance(x, dict)]
-        if not ids or not all(x.isdigit() for x in ids) or len(set(ids)) != len(ids):
-            return []
-        if expected and len(ids) < expected:
-            return []
-        _DIR_CACHE[sid] = (time.time(), ids)
-        return ids
-    except Exception:
-        return []
-
-
-def _hiker_query(params: Mapping[str, Any]) -> str:
-    """海阔视界 hgPhxQuery() 的等价实现：原样拼接，不做 URL 编码（resolution 里的 * 保留字面）。"""
-    parts = []
-    for key, value in params.items():
-        parts.append("%s=%s" % (key, value))
-    return "&".join(parts)
-
-
-def _video_model(video_id: str, config: Mapping[str, Any], video_url: str | None = None,
-                 sign_mode: str = "sixgod", single: bool = False) -> dict[str, Any]:
-    # 2026-11-16: v0.16.5 MedusaV5 真签名（medusa 字段6=license 修复，真网 6/6 成功）。
-    # 置于老签名之前作为主力——老链路 (_core_sixgod) 恒回试看/空体；V5 失败才回落老逻辑。
-    # ===== V51-CALL-MARK =====
-    # 2026-12-12: v0.16.36 对齐链路（74732 + video_model/v1/ + field21=369 + flags 全零）。
-    try:
-        _v51_model = _v51_preload(video_id.split("@")[0].strip())
-        if _v51_model:
-            return _v51_model
-    except Exception as _v51e:
-        try:
-            _hgv5_log("v51 preload fail: %s" % str(_v51e)[:50])
-        except Exception:
-            pass
-    try:
-        return _video_model_v5(video_id, config)
-    except Exception as _v5_err:  # noqa: BLE001
-        _hgv5_log("v5 signed fail: %s -> tab fallback" % str(_v5_err)[:70])
-    # 2026-11-21: v0.16.11 GET video_tab 严格兜底(v5 POST 恒回空时稳定出 5 档正片)
-    try:
-        return _hgv5_model_tab(video_id)
-    except Exception as _tab_err:  # noqa: BLE001
-        _hgv5_log("v5 tab fail: %s -> remote signer fallback" % str(_tab_err)[:70])
-    # 2026-11-26: 本地签名失败 -> 立刻走远程签名服务兜底（约 1.2s，5档含1080p）。
-    try:
-        _rm = _rs_video_model(video_id.split("@")[0].strip())
-        if _rm:
-            return _rm
-    except Exception as _rme:
-        _hgv5_log("remote signer fail: %s" % str(_rme)[:60])
-    devices = _device_config(config)
-    params = {
-        "iid": devices["install_id"],
-        "device_id": devices["device_id"],
-        "ac": "wifi",
-        "channel": "update_64",
-        "aid": "8662",
-        "app_name": "novelread",
-        "version_code": "71332",
-        "version_name": "7.1.3.32",
-        "device_platform": "android",
-        "os": "android",
-        "ssmix": "a",
-        "device_type": "25053RT47C",
-        "device_brand": "Redmi",
-        "language": "zh",
-        "os_api": "36",
-        "os_version": "16",
-        "manifest_version_code": "71332",
-        "resolution": "1280*2772",
-        "dpi": "520",
-        "update_version_code": "71332",
-        "host_abi": "arm64-v8a",
-        "dragon_device_type": "phone",
-        "pv_player": "71332",
-        "compliance_status": "0",
-        "need_personal_recommend": "1",
-        "player_so_load": "1",
-        "is_android_pad_screen": "0",
-    }
-    payload = {
-        "biz_param": {
-            "detail_page_version": 0,
-            "device_level": 3,
-            "disable_digg_stat": False,
-            "need_all_video_definition": True,
-            "need_mp4_align": False,
-            "use_os_player": False,
-            "use_server_dns": False,
-            "video_platform": 1024,
-        },
-    }
-    if single:
-        # video_model/v1/（multi_ 停服后的现行接口）：顶层 video_id
-        payload["video_id"] = video_id
-    else:
-        payload["mixed_video_id_map"] = {"1004": [video_id]}
-    request_headers = {
-        "User-Agent": APP_UA,
-        "Accept": "application/json; charset=utf-8,application/x-protobuf",
-        "Content-Type": "application/json; charset=UTF-8",
-        "x-xs-from-web": "0",
-        "x-ss-req-ticket": str(int(time.time() * 1000)),
-        "x-tt-request-tag": "t=0;n=0",
-        "sdk-version": "2",
-        "passport-sdk-version": "50561",
-        "x-vc-bdturing-sdk-version": "3.7.2.cn",
-    }
-    if devices.get("cookie"):
-        request_headers["Cookie"] = devices["cookie"]
-    endpoint = video_url or VIDEO_URL
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if sign_mode == "hiker":
-        # 2026-11-10 20:11 同机同网现场：海阔视界能播、狼壳空体。逐字比对两边请求，
-        # 参数、UA、body 完全一致，唯一实质差异在签名头：
-        #   海阔 FQ.signHeaders(qs, body, false, 8662, 1611921764) 只产出
-        #     x-ladon / x-argus / x-ss-stub / x-khronos / x-ss-req-ticket；
-        #   我们走 _core_sixgod，额外塞了 x-gorgon / x-medusa / x-helios / x-tt-dt
-        #     这类视频接口并不认的六神签名。本函数按海阔那套只签 ladon+argus。
-        query = _hiker_query(params)
-        _hiker_sig = _dm_sign_headers(
-            query,
-            body,
-            str(devices.get("device_id") or ""),
-            str(devices.get("install_id") or ""),
-            8662,
-            1611921764,
-        )
-        signed_headers = {
-            "User-Agent": APP_UA,
-            "Accept": "application/json; charset=utf-8,application/x-protobuf",
-            "Content-Type": "application/json",
-            "x-xs-from-web": "0",
-            "sdk-version": "2",
-        }
-        signed_headers.update(_hiker_sig)
-        if devices.get("cookie"):
-            signed_headers["Cookie"] = str(devices["cookie"])
-        signed_url = endpoint + "?" + query
-    else:
-        signed_headers, signed_url = _core_sixgod(
-            endpoint,
-            params,
-            devices,
-            payload,
-            request_headers,
-        )
-    try:
-        response = requests.post(
-            signed_url,
-            headers=signed_headers,
-            data=body,
-            timeout=30,
-        )
-    except Exception:
-        raise
-    response_data = _json_response(response)
-    data = response_data.get("data") or {}
-    if not isinstance(data, Mapping):
-        raise HongguoPluginError("video_model 数据为空")
-    entry: Any = data.get(video_id)
-    if entry is None:
-        for value in data.values():
-            if isinstance(value, Mapping):
-                entry = value
-                break
-            if isinstance(value, list) and value and isinstance(value[0], Mapping):
-                entry = value[0]
-                break
-    if not isinstance(entry, Mapping):
-        entry = data
-    raw_model = entry.get("video_model") if isinstance(entry, Mapping) else None
-    if raw_model is None:
-        raw_model = data.get("video_model")
-    if raw_model is None and ("video_list" in data or "dynamic_video_list" in data):
-        raw_model = data  # video_model/v1/ 可能直接把播放模型铺在 data 顶层
-    if isinstance(raw_model, str):
-        try:
-            raw_model = json.loads(raw_model)
-        except ValueError as exc:
-            raise HongguoPluginError("video_model JSON 无效") from exc
-    if not isinstance(raw_model, Mapping):
-        raise HongguoPluginError("video_model 为空")
-    return dict(raw_model)
-
-# ===== WEB FULL FALLBACK (from 红果短剧sky.py, 官网完整 360p) =====
-_WEBFB_ORIGIN = "https://hongguoduanju.com"   # 必须无 www(www 会 301)
-_WEBFB_PATH = "/api/video/protected/fallback-play-info"
-_WEBFB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-             "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-_WEBFB_CDN_RE = re.compile(r"(^|\.)(?:qznovelvod|fqnovelvod|douyinvod)\.com$", re.I)
-_HTTP_WEBFB = None
-_WEBFB_CACHE: dict[str, tuple] = {}   # vid -> (url, expire_ts)
-_WEBFB_TTL = 120
-
-
-def _http_webfb():
-    """官网兜底接口专用连接池: 不走环境代理(对齐开源实现 proxy:false + 官网真实DNS)。"""
-    global _HTTP_WEBFB
-    if _HTTP_WEBFB is None:
-        sess = requests.Session()
-        try:
-            sess.trust_env = False
-        except Exception:
-            pass
-        _HTTP_WEBFB = sess
-    return _HTTP_WEBFB
-
-
-def _web_fallback_url(vid: str) -> str:
-    """官网完整公开兜底片源。成功返回可直接播放的完整 360p MP4 直链, 失败返回 ''。
-
-    与 /video/public/<vid>/360p.mp4(SEO 10 秒试看)不同, 这条返回整集正片。
-    只对"当前公开分集"可用, 其它 vid 会回 public_fallback_unavailable —— 属正常。
-    """
-    bare = _text(vid).split("@")[0].strip()
-    if not bare.isdigit():
-        return ""
-    now = time.time()
-    cached = _WEBFB_CACHE.get(bare)
-    if cached and cached[1] > now + 5:
-        return cached[0]
-    try:
-        resp = _http_webfb().post(
-            _WEBFB_ORIGIN + _WEBFB_PATH,
-            data=json.dumps({"item_id": bare}),
-            headers={"User-Agent": _WEBFB_UA, "Accept": "application/json",
-                     "Content-Type": "application/json", "Referer": _WEBFB_ORIGIN + "/"},
-            timeout=8, allow_redirects=False)
-        if resp.status_code != 200 or not resp.content:
-            return ""
-        payload = resp.json()
-        if not isinstance(payload, Mapping):
-            return ""
-        base_resp = payload.get("base_resp")
-        code = (base_resp.get("StatusCode") if isinstance(base_resp, Mapping) else None)
-        if code is None:
-            code = payload.get("code", -1)
-        try:
-            code = int(code)
-        except (TypeError, ValueError):
-            code = -1
-        if code != 0:
-            return ""
-        raw_url = _text(payload.get("main_url"))
-        if not raw_url.startswith("https://"):
-            return ""
-        parsed = urlparse(raw_url)
-        if not _WEBFB_CDN_RE.search(parsed.hostname or ""):
-            return ""
-        try:
-            expire = int(payload.get("url_expire") or 0)
-        except (TypeError, ValueError):
-            expire = 0
-        if expire and expire <= now + 5:
-            return ""
-        _WEBFB_CACHE[bare] = (raw_url, now + _WEBFB_TTL)
-        _hgv5_log("web fallback %s ok (%dB, expire=%s)"
-                  % (bare, len(resp.content), expire))
-        return raw_url
-    except Exception as exc:  # noqa: BLE001
-        _hgv5_log("web fallback %s fail: %s" % (bare, str(exc)[:60]))
-        return ""
-
-
-
-
-def _video_list_from_model(model: Mapping[str, Any]) -> Any:
-    for key in ("video_list", "dynamic_video_list"):
-        if model.get(key) is not None:
-            return model[key]
-    dynamic = model.get("dynamic_video")
-    if isinstance(dynamic, Mapping):
-        for key in ("dynamic_video_list", "video_list", "list"):
-            if dynamic.get(key) is not None:
-                return dynamic[key]
-    video_info = model.get("video_info")
-    if isinstance(video_info, Mapping):
-        data = video_info.get("data")
-        if isinstance(data, Mapping):
-            return _video_list_from_model(data)
-    data = model.get("data")
-    if isinstance(data, Mapping):
-        return _video_list_from_model(data)
-    return None
-
-
-_QUALITY_ORDER = ("2160", "1440", "1080", "720", "576", "540", "480", "360")
-
-def _int(value: Any) -> int:
-    match = re.search(r"\d+", _text(value))
-    return int(match.group()) if match else 0
-
-def _quality(value: Any) -> str:
-    text = _text(value).lower()
-    match = re.search(r"(2160|1440|1080|720|576|540|480|360)", text)
-    return match.group(1) if match else "1080"
-
-def _quality_hint(value: Any) -> str:
-    """同 _quality，但识别不出时返回空串。
-    不能一律兜底 '1080'：否则所有未标注清晰度的条目会合并到同一个 key 并互相覆盖，
-    最终只剩最后一条，导致切任何清晰度拿到的都是同一条（甚至是没有视轨的那条）。"""
-    text = _text(value).lower()
-    match = re.search(r"(2160|1440|1080|720|576|540|480|360)", text)
-    return match.group(1) if match else ""
-
-def _definition_of(item: Mapping[str, Any]) -> str:
-    """从一条播放模型条目里提取清晰度，尽量覆盖上游各种字段命名。"""
-    if not isinstance(item, Mapping):
-        return ""
-    meta = item.get("video_meta")
-    if not isinstance(meta, Mapping):
-        meta = {}
-    for value in (
-        item.get("definition"),
-        item.get("definition_code"),
-        item.get("video_definition"),
-        item.get("definition_type"),
-        item.get("vheight"),
-        item.get("height"),
-        item.get("quality"),
-        item.get("gear_name"),
-        item.get("quality_name"),
-        item.get("p"),
-        meta.get("definition"),
-        meta.get("vheight"),
-        meta.get("height"),
-        meta.get("quality"),
-    ):
-        hint = _quality_hint(value)
-        if hint:
-            return hint
-    return ""
-
-def _select_quality(video_list: Any, wanted: str = "1080") -> tuple[str, dict[str, Any]]:
-    def rows_from(value: Any, hinted_quality: str = "") -> list[tuple[str, dict[str, Any]]]:
-        if isinstance(value, list):
-            result: list[tuple[str, dict[str, Any]]] = []
-            for item in value:
-                result.extend(rows_from(item, hinted_quality))
-            return result
-        if not isinstance(value, Mapping):
-            return []
-        if any(
-            key in value
-            for key in (
-                "main_url",
-                "backup_url",
-                "backup_url_1",
-                "play_addr",
-                "spade_a",
-                "encrypt_info",
-            )
-        ):
-            return [(hinted_quality, dict(value))]
-        result = []
-        for key, item in value.items():
-            if key in {"dynamic_video", "video_info", "data"} and isinstance(item, Mapping):
-                result.extend(rows_from(item, hinted_quality))
-                continue
-            if key in {"video_list", "dynamic_video_list", "list"}:
-                result.extend(rows_from(item, _quality_hint(key)))
-                continue
-            if isinstance(item, (Mapping, list)):
-                result.extend(rows_from(item, _quality_hint(key)))
-        return result
-
-    candidates = rows_from(video_list)
-    rows: dict[str, dict[str, Any]] = {}
-    # 无法识别清晰度时用 idxN 兜底成唯一 key，保证每条候选都被保留（不再互相覆盖）
-    for index, (hinted_quality, item) in enumerate(candidates):
-        definition = _definition_of(item) or _quality_hint(hinted_quality) or ("idx%d" % index)
-        # 同一清晰度出现多条（bvc2 + hvc1 ABR 变体）时，优先留下壳能解的那条，
-        # 否则先到的 bvc2 会把可播的 hvc1 顶掉，表现为只有声音没有画面
-        if definition not in rows or (
-            _hg_entry_is_bytevc2(rows[definition]) and not _hg_entry_is_bytevc2(item)
-        ):
-            rows[definition] = item
-    if not rows:
-        raise HongguoPluginError("播放模型没有清晰度")
-    requested = _quality(wanted)
-    order = [requested] + [item for item in _QUALITY_ORDER if item != requested]
-    for definition in order:
-        if definition in rows:
-            return definition, rows[definition]
-    # 清晰度全部识别不出：按码率/体积降序，取质量最好的一条（而不是碰运气取最后一条）
-    def _rank(key: str) -> int:
-        item = rows[key]
-        bitrate = _int(item.get("bitrate") or item.get("bit_rate") or 0)
-        size = _int(item.get("size") or item.get("duration_ms") or 0)
-        return bitrate * 1000000 + size
-    definition = max(rows, key=_rank)
-    return definition, rows[definition]
-
-def _fallback_api_value(value: Any) -> str:
-    if isinstance(value, Mapping):
-        return _first(
-            value.get("fallback_api"),
-            value.get("url"),
-            value.get("api"),
-            value.get("data"),
-        )
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            result = _fallback_api_value(item)
-            if result:
-                return result
-        return ""
-    text = _text(value)
-    if text.startswith("{"):
-        try:
-            decoded = json.loads(text)
-        except ValueError:
-            decoded = {}
-        if decoded:
-            return _fallback_api_value(decoded)
-    return text if len(text) > 10 else ""
-
-def _decrypt_spade_url(value: str, key_seed: bytes) -> str:
-    raw = _b64(value)
-    if len(raw) < 20 or raw[0] != 0xA8 or raw[2:4] != b"\x01\x00":
-        raise HongguoPluginError("spade URL 头无效")
-    cipher_data = raw[4 : len(raw) - (len(raw) - 4) % 16]
-    if not cipher_data:
-        raise HongguoPluginError("spade URL 密文为空")
-    constants = bytes.fromhex(
-        "4dd4c2e6b83162090e52b3c7a6733ba4"
-        "1cb2462b829ab58a196b39db57177524"
-        "f49baf7f08e8d68d26a72e37c1a95a2f"
-        "1f05a51892aef2949732b62a38aadd58"
-    )
-    first = hashlib.sha512(key_seed).digest()
-    second = hashlib.sha512(first + constants).digest()
-    plaintext = _aes_cbc_decrypt(second[:16], second[16:32], cipher_data)
-    if plaintext:
-        padding = plaintext[-1]
-        if 1 <= padding <= 16 and padding <= len(plaintext):
-            plaintext = plaintext[:-padding]
-    return plaintext.rstrip(b"\0").decode("utf-8", errors="replace")
-
-def _key_seed_from_model(model: Mapping[str, Any]) -> bytes:
-    value = _text(model.get("key_seed"))
-    if value:
-        return _b64(value)
-    for key in ("dynamic_video", "video_info", "data"):
-        nested = model.get(key)
-        if isinstance(nested, Mapping):
-            result = _key_seed_from_model(nested)
-            if result:
-                return result
-    return b""
-def _page(url):
-    last_err = None
-    for attempt in range(2):
-        try:
-            # 复用线程本地 session（keep-alive），省掉每次新建连接 + TLS 握手的开销
-            r = _hg_session().get(
-                url,
-                headers={
-                    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-                    "Cache-Control": "no-cache",
-                },
-                timeout=8,
-            )
-            r.raise_for_status()
-            r.encoding = r.encoding or "utf-8"
-            if not r.text or "_ROUTER_DATA" not in r.text:
-                raise RuntimeError("empty or invalid page")
-            return r.text
-        except Exception as err:
-            last_err = err
-            if attempt == 0:
-                try:
-                    time.sleep(0.3)
-                except Exception:
-                    pass
-    raise RuntimeError("page fetch failed: %s" % last_err)
-
-def _data(url):
-    html = _page(url)
-    m = re.search(r"(?:window\.)?_ROUTER_DATA\s*=\s*", html)
-    if not m:
-        return {}
-    try:
-        return json.JSONDecoder().raw_decode(html[m.end():])[0]
-    except (ValueError, TypeError):
-        return {}
-
-def _item(x):
-    x = x or {}
-    vd = x.get("video_data") if isinstance(x.get("video_data"), dict) else x
-    sid = str(
-        vd.get("series_id")
-        or x.get("series_id")
-        or x.get("keyword")
-        or vd.get("keyword")
-        or ""
-    )
-    name = str(
-        vd.get("series_title")
-        or vd.get("series_name")
-        or x.get("series_name")
-        or x.get("name")
-        or "未命名"
-    )
-    count = vd.get("episode_cnt") or x.get("episode_cnt") or 0
-    pic = str(vd.get("series_cover") or x.get("series_cover") or "")
-    intro = str(vd.get("series_intro") or x.get("series_intro") or "")
-    return {
-        "vod_id": sid,
-        "vod_name": name,
-        "vod_pic": pic,
-        "vod_remarks": ("全%s集" % count) if count else "",
-        "vod_content": intro,
-    }
-
-def _cat_item(x):
-    return _item(x)
-
-# ===================== 分季 + 首页板块（本次改动） =====================
-_HG_TAB_MAP = {
-    "all": ("real-drama", u"热播短剧"),
-    "human": ("real-drama", u"热播短剧"),
-    "comic": ("comic-drama", u"热播漫剧"),
-}
-_HG_SEASON_CACHE = {}
-_HG_SEARCH_API = SITE + "/api/search/result/"
-_HG_SEASON_RE = re.compile(u"第\\s*([0-9]{1,3}|[一二三四五六七八九十]{1,3})\\s*[季部]")
-# 标题结尾的裸数字也当季号（如「……我终于发达了7」），数字前不能紧跟数字，避免把年份 1980 当季号
-_HG_TAIL_RE = re.compile(u"(?:[\\s·\\-—_：:.、]+)?(?<![0-9])([0-9]{1,3}|[一二三四五六七八九十]{1,3})\\s*$")
-# 「反向拿捏2：和闺蜜穿七零带着婆婆一起离」这类：季号贴在主标题末尾、后面接冒号副标题。
-# 只看冒号前的主标题尾部，1~2 位阿拉伯数字或半/全角括号数字；数字前不能紧跟数字（防 1980、2024）
-_HG_MAIN_TAIL_RE = re.compile(u"(?:[\\s·\\-—_]*)(?:[（(]\\s*([0-9]{1,2})\\s*[)）]|(?<![0-9])([0-9]{1,2}))\\s*$")
-_HG_CN = u"零一二三四五六七八九十"
-
-
-def _hg_cn(n):
-    try:
-        n = int(n)
-    except Exception:
-        return str(n)
-    if n <= 10:
-        return _HG_CN[n]
-    if n < 20:
-        return u"十" + _HG_CN[n % 10]
-    if n < 100:
-        return _HG_CN[n // 10] + u"十" + (_HG_CN[n % 10] if n % 10 else u"")
-    return str(n)
-
-
-def _hg_num(t):
-    t = str(t or "")
-    if t.isdigit():
-        return int(t)
-    if t == u"十":
-        return 10
-    if t.startswith(u"十"):
-        return 10 + (_HG_CN.index(t[1]) if len(t) > 1 and t[1] in _HG_CN else 0)
-    if u"十" in t:
-        a, _, b = t.partition(u"十")
-        return _HG_CN.index(a) * 10 + (_HG_CN.index(b) if b and b in _HG_CN else 0)
-    return _HG_CN.index(t) if t in _HG_CN else 0
-
-
-def _hg_season_no(name):
-    m = _HG_SEASON_RE.search(name or "")
-    if m:
-        return _hg_num(m.group(1))
-    t = _HG_TAIL_RE.search(name or "")
-    if t:
-        n = _hg_num(t.group(1))
-        return n if 0 < n <= 99 else 0
-    # 冒号副标题写法：季号在主标题末尾（第一部没有数字，按第一季处理）
-    main, sub = _hg_split_title(name)
-    if sub:
-        mm = _HG_MAIN_TAIL_RE.search(main)
-        if mm:
-            n = int(mm.group(1) or mm.group(2) or 0)
-            return n if 0 < n <= 99 else 0
-    return 0
-
-
-def _hg_bare_style(name):
-    """True 表示这部剧的季号是裸数字写法（标题里没有「第N季/部」）。"""
-    return not _HG_SEASON_RE.search(name or u"")
-
-
-def _hg_split_title(name):
-    """按第一个冒号拆成（主标题, 副标题）；没有冒号时副标题为空串。"""
-    raw = (name or u"").strip()
-    for sep in (u"：", u":"):
-        i = raw.find(sep)
-        if 0 < i < len(raw) - 1:
-            return raw[:i].strip(), raw[i + 1:].strip()
-    return raw, u""
-
-
-def _hg_main_style(name):
-    """「主标题+季号：副标题」写法里剥掉季号的主标题；不适用时返回空串。
-
-    只认这种形状：没有「第N季/部」、整个标题末尾没有裸数字（那是「道印入体：…7」
-    的写法，季号挂在副标题后面）、冒号前的主标题 4~12 个字。这样普通带副标题的剧
-    不会被拉去多探两轮。
-    """
-    raw = (name or u"").strip()
-    main, sub = _hg_split_title(raw)
-    if not sub or not (4 <= len(main) <= 12):
-        return u""
-    if _HG_SEASON_RE.search(raw) or _HG_TAIL_RE.search(raw):
-        return u""
-    mn = _HG_MAIN_TAIL_RE.sub(u"", main).strip(u"：:·-—_ 　")
-    if mn == main and re.search(u"[0-9]", main[-2:]):
-        # 主标题自己就以数字结尾（重生1980、2024 这类），不是季号写法
-        return u""
-    return mn
-
-
-def _hg_probe_kws(base, n, name):
-    """缺失季的探测关键词。主标题带季号的写法要按原样拼，只搜基名搜不到。"""
-    mn = _hg_main_style(name)
-    if mn:
-        main, sub = _hg_split_title(name)
-        if _HG_MAIN_TAIL_RE.search(main):
-            # 手上已是第 N 部（主标题自带数字）：另一部靠基名搜索就能带出来，不必再探
-            return []
-        return [mn + str(n) + u"：" + sub]
-    if _hg_bare_style(name):
-        return [base + str(n)]
-    return [base + u"第%s季" % _hg_cn(n)]
-
-
-def _hg_base_name(name):
-    raw = (name or u"").strip()
-    b = _HG_SEASON_RE.sub(u"", raw).strip(u"：:·-—_ 　")
-    if b == raw:
-        # 裸数字结尾：剥掉数字再当基名，基名不足 4 个字就不剥（防「重生1980」这类误伤）
-        b2 = _HG_TAIL_RE.sub(u"", raw).strip(u"：:·-—_ 　")
-        if len(b2) >= 4 and b2 != raw:
-            b = b2
-    if len(b) < 4:
-        return u""
-    return b
-
-
-def _hg_group_id(sd):
-    si = sd.get("season_info") if isinstance(sd, dict) else None
-    if isinstance(si, dict):
-        g = si.get("series_group_id")
-        if g:
-            return str(g)
-    return u""
-
-
-_HG_TLS = threading.local()
-
-
-def _hg_session():
-    """每线程复用一条 requests 会话：keep-alive + gzip，省握手开销。"""
-    ses = getattr(_HG_TLS, "ses", None)
-    if ses is None:
-        ses = requests.Session()
-        ses.trust_env = False
-        ses.headers.update({
-            "User-Agent": UA,
-            "Referer": SITE + "/",
-            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Accept-Encoding": "gzip, deflate",
-        })
-        _HG_TLS.ses = ses
-    return ses
-
-
-def _hg_fetch_sd(sid, timeout=8, retries=4):
-    """拉详情。官网会随机返回 72KB 的 JS 风控挑战页（无 _ROUTER_DATA），
-    单次失败不代表这部剧没数据；必须换会话重试，否则详情空壳被缓存后整部剧显示无数据。"""
-    for attempt in range(max(1, retries)):
-        try:
-            url = SITE + "/detail?series_id=" + quote(str(sid), safe=u"")
-            if attempt:
-                # 换会话 + 随机查询参数，避开同一连接的风控分流
-                _HG_TLS.ses = None
-                url += "&_hg=" + str(random.randint(100000, 999999))
-            r = _hg_session().get(url, timeout=timeout)
-            if r.status_code != 200:
-                continue
-            j = _router_data(r.text)
-            p = ((j.get(u"loaderData") or {}).get(u"detail_page") or {}) if isinstance(j, dict) else {}
-            sd = p.get(u"seriesDetail") or {}
-            if not sd:
-                continue
-            # 2026-11-27 起官网详情只给 3 个混淆试看 ID（episode_cnt 仍是全量），
-            # 对齐 v0.16.24 EpisodeDirectory：集数不足时用 App 匿名签名取完整目录。
-            try:
-                cnt = int(sd.get("episode_cnt") or 0)
-                have = [str(x) for x in (sd.get("vid_list") or [])]
-                if cnt and len(have) < cnt:
-                    full = _directory_episodes(sid, cnt)
-                    if full and len(full) > len(have):
-                        sd = dict(sd)
-                        sd["vid_list"] = full
-            except Exception:
-                pass
-            return sd
-        except Exception:
-            continue
-    return {}
-
-
-# 分季详情缓存：**只放进程内**，按用户要求不在设备本地建 json 文件。
-# 原来这里落盘 hg_seasons_cache.json（6h/24h 跨进程缓存），现在改成内存表：
-# 进程存活期间详情/分季仍然零请求复用，进程重启后重新拉一次，不留任何本地文件。
-_HG_DISK_MEM: dict[str, Any] = {}
-
-
-def _hg_slim(sd):
-    """只留拼线路要用的字段，控制缓存文件体积。"""
-    if not isinstance(sd, dict):
-        return {}
-    cele = [str(c.get("nickname") or "") for c in (sd.get("celebrities") or []) if isinstance(c, dict)]
-    return {
-        "series_id": str(sd.get("series_id") or ""),
-        "series_name": str(sd.get("series_name") or ""),
-        "series_cover": str(sd.get("series_cover") or ""),
-        "series_intro": str(sd.get("series_intro") or ""),
-        "episode_right_text": str(sd.get("episode_right_text") or ""),
-        "episode_cnt": sd.get("episode_cnt") or 0,
-        "tags": sd.get("tags") if isinstance(sd.get("tags"), list) else [],
-        "celebrities": [{"nickname": n} for n in cele if n],
-        "vid_list": [str(x) for x in (sd.get("vid_list") or [])],
-        "season_info": sd.get("season_info") if isinstance(sd.get("season_info"), dict) else {},
-    }
-
-
-def _hg_disk_load():
-    """取进程内分季缓存（不读本地文件）。"""
-    try:
-        return _HG_DISK_MEM
-    except Exception:
-        return {}
-
-
-def _hg_disk_save(all_data):
-    """只写进程内缓存：按用户要求不落盘，不生成 hg_seasons_cache.json。"""
-    try:
-        items = sorted(all_data.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:120]
-        new = dict(items)
-    except Exception:
-        return
-    _HG_DISK_MEM.clear()
-    _HG_DISK_MEM.update(new)
-
-
-def _hg_sd(sid):
-    """单部详情：App 直连取全量剧集 → 官网补 season_info（分季）→ 进程缓存 300s。
-
-    App 后端 multi_video_detail 不受官网 JS 风控页影响、一次拿全量分集；
-    但它没有 season_info（分季必需），所以再从官网详情补这一个字段。
-    官网拿不到 season_info 时仍按单季返回，线路逻辑不变。
-    """
-    key = u"sd:" + str(sid)
-    hit = _HG_SEASON_CACHE.get(key)
-    if hit and time.time() - hit[0] < 300:
-        return hit[1]
-    sd = {}
-    try:
-        sd = _app_series_detail(sid) or {}
-    except Exception:
-        sd = {}
-    web = {}
-    # App 详情已给出 related_album_id（映射为 season_info），正常情况不再碰官网。
-    # 只有「App 完全没剧集」或「标题带季号但 App 没给组 ID」才轻量问一次官网：
-    # 官网约半数请求回风控页，重试 4 次会把详情拖到 5 秒以上。
-    need_web = not sd.get("vid_list")
-    if sd and not sd.get("season_info"):
-        try:
-            if _hg_season_no(sd.get("series_name") or "") > 0:
-                need_web = True
-        except Exception:
-            pass
-    if need_web:
-        try:
-            web = _hg_fetch_sd(sid, timeout=3, retries=1) or {}
-        except Exception:
-            web = {}
-    if sd:
-        # 用官网详情补分季字段（App 详情不带 season_info）
-        if web.get("season_info") and not sd.get("season_info"):
-            sd["season_info"] = web["season_info"]
-        for f in ("episode_right_text", "series_intro", "series_cover",
-                  "series_name", "celebrities"):
-            if not sd.get(f) and web.get(f):
-                sd[f] = web[f]
-    else:
-        sd = web or {}
-    if not sd:
-        # 失败只缓存 5 秒：官网风控页出现率高，缓存太久会让整部剧在 App 里长时间"没数据"
-        _HG_SEASON_CACHE[key] = (time.time() - 295, sd)
-        _trim_store(_HG_SEASON_CACHE, cap=256)
-        return sd
-    _HG_SEASON_CACHE[key] = (time.time(), sd)
-    _trim_store(_HG_SEASON_CACHE, cap=256)
-    return sd
-
-
-def _hg_candidates(kw, pages=2, deadline=None):
-    """站内搜索取候选 (sid, name)。App 搜索优先（官网搜索已失效），失败回落官网。"""
-    out = []
-    seen = set()
-    # App 搜索是真网可用的候选来源；分季发现全靠它（官网 /api/search 恒空）。
-    # 注意 _app_search_v093 定义在文件末尾（模块级），运行时调用无顺序问题。
-    # 分季调用不能污染用户搜索的翻页游标，调用前后保护 _APP_SEARCH_CTX。
-    _ctx_backup = dict(_APP_SEARCH_CTX)
-    try:
-        items, _more = _app_search_v093(kw, 1)
-        for it in (items or []):
-            sid = str(it.get("vod_id") or "")
-            name = str(it.get("vod_name") or "")
-            if sid.isdigit() and sid not in seen:
-                seen.add(sid)
-                out.append((sid, name))
-    except Exception:
-        pass
-    finally:
-        _APP_SEARCH_CTX.clear()
-        _APP_SEARCH_CTX.update(_ctx_backup)
-    if out:
-        return out
-    for pg in range(1, pages + 1):
-        if deadline is not None and time.time() > deadline:
-            break
-        try:
-            d = _search_api(kw, pg) or {}
-        except Exception:
-            break
-        rows = d.get(u"searchList") or []
-        for it in rows:
-            vd = it.get(u"video_data") if isinstance(it.get(u"video_data"), dict) else it
-            sid = str(vd.get(u"series_id") or it.get(u"series_id") or u"")
-            if not sid.isdigit() or sid in seen:
-                continue
-            seen.add(sid)
-            out.append((sid, str(it.get(u"name") or vd.get(u"series_title") or u"")))
-            if len(out) >= 40:
-                return out
-        if not d.get(u"hasMore"):
-            break
-    return out
-
-
-
-
-_HG_PRE_LOCK = threading.Lock()
-_HG_PRE_RUNNING = [0]
-_HG_PRE_MAX = 3
-
-
-def _hg_prefetch(sids, limit=3):
-    """后台预热：给刚出现的 series_id 预拉详情写缓存。绝不阻塞调用方，异常全吞。"""
-    if not sids:
-        return
-    todo = [str(x) for x in sids if str(x).isdigit()][:limit]
-    if not todo:
-        return
-    try:
-        disk = _hg_disk_load()
-    except Exception:
-        disk = {}
-
-    def _run():
-        for sid in todo:
-            with _HG_PRE_LOCK:
-                if _HG_PRE_RUNNING[0] >= _HG_PRE_MAX:
-                    return
-                _HG_PRE_RUNNING[0] += 1
-            try:
-                c = disk.get(sid)
-                if isinstance(c, dict):
-                    continue
-                sd = _hg_sd(sid)
-                if not sd:
-                    continue
-                seasons = _hg_seasons(sid, sd)
-                _all = _hg_disk_load()
-                _pl = {"v": 3, "ts": time.time(), "self": _hg_slim(sd),
-                       "seasons": [{"no": no, "sd": _hg_slim(d)} for no, d in seasons]}
-                _all[sid] = _pl
-                for _no, _d in seasons:
-                    _xid = str(_d.get("series_id") or u"")
-                    if _xid and _xid != sid:
-                        _all[_xid] = _pl
-                _hg_disk_save(_all)
-            except Exception:
-                pass
-            finally:
-                with _HG_PRE_LOCK:
-                    _HG_PRE_RUNNING[0] -= 1
-
-    try:
-        t = threading.Thread(target=_run, name="hg-prefetch")
-        t.daemon = True
-        t.start()
-    except Exception:
-        pass
-
-
-def _hg_seasons(sid, sd, budget=9.0):
-    """真分季：基名搜索一页 + 缺失季定向探测；探测与拉详情同池并发，命中即收敛。"""
-    ck = u"season:" + str(sid)
-    hit = _HG_SEASON_CACHE.get(ck)
-    if hit and time.time() - hit[0] < 900:
-        return hit[1]
-    gid = _hg_group_id(sd)
-    if not gid:
-        return [(0, sd)]
-    base = _hg_base_name(sd.get("series_name") or u"")
-    if not base:
-        return [(0, sd)]
-    t_end = time.time() + budget
-    _nm0 = sd.get("series_name") or u""
-    _bare = _hg_bare_style(_nm0)
-    # 「反向拿捏2：副标题」这类写法的主标题；非空才值得多探一轮
-    _main_ref = _hg_main_style(_nm0)
-    known = {(_hg_season_no(_nm0) or 1): str(sid)}
-    extra = []
-    try:
-        for csid, nm in _hg_candidates(base, 1, time.time() + min(3.0, budget)):
-            n = _hg_season_no(nm)
-            # 同一主标题、没有季号的那一部就是第一部
-            if not n and _main_ref and _hg_main_style(nm) == _main_ref:
-                n = 1
-            if n and n not in known:
-                known[n] = csid
-            elif not n:
-                extra.append(csid)
-    except Exception:
-        pass
-    found = {str(sid): sd}
-    pending = {}
-    probed = set()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-        for cid in list(known.values()) + extra[:1]:
-            if cid != str(sid) and cid not in found and cid not in pending:
-                pending[ex.submit(_hg_sd, cid)] = (u"detail", cid)
-        while pending and time.time() < t_end:
-            done = None
-            try:
-                done, _ = concurrent.futures.wait(list(pending), timeout=0.1,
-                                                  return_when=concurrent.futures.FIRST_COMPLETED)
-            except Exception:
-                break
-            for f in done:
-                kind, key = pending.pop(f)
-                try:
-                    val = f.result(timeout=0.1)
-                except Exception:
-                    val = None
-                if kind == u"detail":
-                    if val:
-                        found[key] = val
-                        # 同名诱饵（标题像第 N 季但其实是别的剧）抓进来了：
-                        # 释放这一季的名额，让下面的缺口探测重新去找真身
-                        if str(key) != str(sid) and _hg_group_id(val) != gid:
-                            for _k, _v in list(known.items()):
-                                if str(_v) == str(key):
-                                    known.pop(_k, None)
-                else:
-                    for csid, nm in (val or [])[:4]:
-                        if _hg_season_no(nm) == key and csid not in found and csid not in known.values():
-                            known[key] = csid
-                            pending[ex.submit(_hg_sd, csid)] = (u"detail", csid)
-                            break
-            # 缺失季：1..max+1 里没着落的，补探测（每轮最多 4 个）
-            # 已从搜索里认到季号、详情还在路上的，也算有着落，不再重复探同一季
-            _ver = set(x for x in known.keys() if x)
-            for _k, _d in found.items():
-                if _d and (str(_k) == str(sid) or _hg_group_id(_d) == gid):
-                    _ver.add(_hg_season_no(_d.get(u"series_name") or u""))
-            if (len(probed) < 9 and time.time() < t_end
-                    and (len(_ver) >= 2 or _hg_season_no(_nm0) > 0 or bool(_main_ref))):
-                mx = max(_ver) if _ver else 1
-                # 只补 1..mx 的缺口；不再探 mx+1（首搜已含全部季时会白跑一轮搜索，
-                # 这正是按季详情首次耗时的主要来源）
-                for n in [x for x in range(1, mx + 1) if x not in _ver and x not in probed][:4]:
-                    probed.add(n)
-                    for _kw in _hg_probe_kws(base, n, _nm0):
-                        pending[ex.submit(_hg_candidates, _kw, 1,
-                                          time.time() + 3)] = (u"probe", n)
-    # 收尾补漏：诱饵被剔除后总会留下空洞，按缺的季号再定向探一次（最多 2 个）
-    _have = set()
-    for _x, _d in found.items():
-        if _d and (str(_x) == str(sid) or _hg_group_id(_d) == gid):
-            _have.add(_hg_season_no(_d.get(u"series_name") or u""))
-    _mx = max(_have) if _have else 1
-    _need = [x for x in range(1, _mx + 1) if x not in _have][:2]
-    if _need:
-        # 两个缺号并发探，不再一个搜完再搜下一个
-        _cand = {}
-        try:
-            _kwjobs = [(kw, _n) for _n in _need for kw in _hg_probe_kws(base, _n, _nm0)]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(_kwjobs))) as _ex:
-                _fs = {_ex.submit(_hg_candidates, kw, 1, time.time() + 3): _n
-                       for kw, _n in _kwjobs}
-                for _f in list(_fs):
-                    try:
-                        _cand[_fs[_f]] = _f.result(timeout=4) or []
-                    except Exception:
-                        _cand[_fs[_f]] = []
-        except Exception:
-            _cand = {}
-        _jobs = []
-        for _n, _cl in _cand.items():
-            for _cid, _nm in (_cl or [])[:3]:
-                if _hg_season_no(_nm) == _n and _cid not in found:
-                    _jobs.append((_n, _cid))
-        if _jobs:
-            try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(_jobs))) as _ex:
-                    _fs2 = {_ex.submit(_hg_sd, _cid): _n for _n, _cid in _jobs}
-                    _got = set()
-                    for _f in list(_fs2):
-                        _n = _fs2[_f]
-                        if _n in _got:
-                            continue
-                        try:
-                            _d = _f.result(timeout=5)
-                        except Exception:
-                            continue
-                        if _d and _hg_group_id(_d) == gid:
-                            found[str(_d.get("series_id") or "")] = _d
-                            _got.add(_n)
-            except Exception:
-                pass
-    seasons = []
-    for x, d in found.items():
-        if not d:
-            continue
-        if x != str(sid) and _hg_group_id(d) != gid:
-            continue
-        seasons.append((_hg_season_no(d.get(u"series_name") or u""), d))
-    # 防误判：分集内容与当前剧或已收季高度重叠的（同一部的重复条目）一律剔除
-    def _vset(d):
-        return set(str(v) for v in (d.get("vid_list") or []))
-    _self_v = _vset(sd)
-    _uniq = []
-    for no, d in seasons:
-        v = _vset(d)
-        if not v:
-            continue
-        _is_self = (d is sd) or (str(d.get("series_id") or u"") == str(sid))
-        dup = False
-        if not _is_self and _self_v:
-            small = min(len(v), len(_self_v))
-            if small and len(v & _self_v) >= max(1, int(small * 0.5)):
-                dup = True
-        if not dup:
-            for _n2, _d2 in _uniq:
-                v2 = _vset(_d2)
-                small = min(len(v), len(v2)) if v2 else 0
-                if small and len(v & v2) >= max(1, int(small * 0.5)):
-                    dup = True
-                    break
-        if not dup:
-            _uniq.append((no, d))
-    seasons = _uniq
-    if len(seasons) < 2:
-        # 凑不出第二部同组剧就保持单线路原样，绝不凭空造季
-        _HG_SEASON_CACHE[ck] = (time.time(), [(0, sd)])
-        _trim_store(_HG_SEASON_CACHE, cap=256)
-        return [(0, sd)]
-    seasons.sort(key=lambda t: (t[0] if t[0] else 1))
-    if not any((d is sd) or (str(d.get("series_id") or "") == str(sid)) for _n, d in seasons):
-        seasons.insert(0, (0, sd))
-    _HG_SEASON_CACHE[ck] = (time.time(), seasons)
-    _trim_store(_HG_SEASON_CACHE, cap=256)
-    return seasons
-
-
-def _hg_cat_list(rows):
-    out = []
-    try:
-        for x in rows:
-            out.append(_cat_item(x))
-    except Exception:
-        pass
-    try:
-        _hg_prefetch([x.get("vod_id") for x in out], 6)
-    except Exception:
-        pass
-    return out
-
-
-def _hg_home_sections():
-    """按首页 homeSections 分板块出卡，标题取 tab_name，取不到给兜底名。"""
-    ck = u"home"
-    hit = _HG_SEASON_CACHE.get(ck)
-    if hit and time.time() - hit[0] < 900:
-        return hit[1]
-    out = []
-    seen = set()
-    try:
-        j = _data(SITE + u"/")
-        secs = (((j.get(u"loaderData") or {}).get(u"page") or {}).get(u"homeSections")) or []
-    except Exception:
-        secs = []
-    if isinstance(secs, list):
-        for sec in secs:
-            if not isinstance(sec, dict):
-                continue
-            tt = str(sec.get(u"tab_type") or u"")
-            tid, tname = _HG_TAB_MAP.get(tt, ("real-drama", u"红果热播"))
-            tn = str(sec.get(u"tab_name") or u"").strip()
-            if tn and tn.lower() not in (u"null", u"none", u"undefined"):
-                tname = tn
-            for x in (sec.get(u"video_list") or []):
-                it = _item(x)
-                vid = str(it.get("vod_id") or u"")
-                if not vid.isdigit() or vid in seen:
-                    continue
-                seen.add(vid)
-                it["type_id"] = tid
-                it["type_name"] = tname
-                out.append(it)
-    _HG_SEASON_CACHE[ck] = (time.time(), out)
-    _trim_store(_HG_SEASON_CACHE, cap=256)
-    return out
-
-
-
-_HG_SEARCH_PRIMED = [False]
-
-
-def _search_api(key: str, page: int = 1) -> dict:
-    """官网搜索接口 /api/search/result（搜索页已改客户端渲染，SSR 无数据）。
-
-    原来每次搜索都先抓一遍 586KB 的首页拿 ttwid，一部十季剧要搜七八次，
-    白花七八个首页请求（实测每次 250~1200ms）。现在复用线程本地 session 直连搜索，
-    真的返回空列表时才补一次首页 cookie 重试，且每个进程只补一次。
-    """
-    empty = {"searchList": [], "totalCount": 0, "totalPages": 1, "hasMore": False}
-    params = {"aid": "8662", "query": str(key or ""), "page": str(max(1, int(page or 1)))}
-
-    def _once():
-        try:
-            # v0.16.24: 搜索接口拒绝缩写浏览器 UA(403 search_rejected)，必须用完整客户端 UA(VIDEO_UA)。
-            r = _hg_session().get(SITE + "/api/search/result", params=params, timeout=8,
-                                  headers={"User-Agent": APP_UA,
-                                           "Accept": "application/json, text/plain, */*",
-                                           "Accept-Language": "zh-CN,zh;q=0.9",
-                                           "Referer": SITE + "/"})
-            if r.status_code != 200:
-                return None
-            return r.json()
-        except Exception:
-            return None
-
-    data = _once()
-    try:
-        if not (isinstance(data, dict) and data.get("searchList")) and not _HG_SEARCH_PRIMED[0]:
-            # 极少数情况下上游要 ttwid 才回数据：补一次首页再试（仅一次）
-            _HG_SEARCH_PRIMED[0] = True
-            try:
-                _hg_session().get(SITE + "/", timeout=8)
-            except Exception:
-                pass
-            data = _once()
-    except Exception:
-        data = data if isinstance(data, dict) else None
-    if not isinstance(data, dict):
-        return empty
-    try:
-        rows = data.get("searchList") or []
-        if not isinstance(rows, list) or not rows:
-            return empty
-        try:
-            total_pages = int(data.get("totalPages") or 1)
-        except Exception:
-            total_pages = 1
-        try:
-            total_count = int(data.get("totalCount") or 0)
-        except Exception:
-            total_count = 0
-        return {
-            "searchList": rows,
-            "totalCount": total_count,
-            "totalPages": max(1, total_pages),
-            "hasMore": bool(data.get("hasMore")),
-        }
-    except Exception:
-        return empty
-
-
-def _search_loader(key: str, page: int = 1) -> dict:
-    """搜索：优先官网 XHR 接口，失败退回旧 SSR 页（已多半无数据，仅兜底）。"""
-    api = _search_api(key, page)
-    if api.get("searchList"):
-        return api
-    last = {}
-    for attempt in range(2):
-        try:
-            data = _data(SITE + "/search/" + quote(str(key), safe=""))
-            loaded = (data.get("loaderData") or {}).get("search_(keyword)/page") or {}
-            if loaded.get("searchList"):
-                return loaded
-            last = loaded or last
-        except Exception:
-            pass
-        try:
-            time.sleep(0.4 * (attempt + 1))
-        except Exception:
-            pass
-    return last
-
-
-def _search_by_keywords(keywords, page: int) -> dict:
-    """多关键词轮换：第 N 页用第 N 个关键词（循环），避免搜索无法翻页。"""
-    page = max(1, int(page or 1))
-    kws = [k for k in (keywords or []) if k]
-    if not kws:
-        kws = ["短剧"]
-    key = kws[(page - 1) % len(kws)]
-    p = _search_loader(key)
-    rows = p.get("searchList") or []
-    # 去重空 id
-    out = []
-    seen = set()
-    for x in rows:
-        it = _item(x)
-        vid = str(it.get("vod_id") or "")
-        if not vid or vid in seen:
-            continue
-        seen.add(vid)
-        out.append(it)
-    # 虚拟页数：关键词数；若站点有 totalCount 也参考
-    total = int(p.get("totalCount") or 0)
-    pagecount = max(len(kws), (total + 9) // 10 if total else len(kws))
-    return {
-        "page": page,
-        "pagecount": max(1, pagecount),
-        "limit": len(out),
-        "total": total or len(out) * pagecount,
-        "list": out,
-    }
-
-
-def _hg_search_scan(key, page=1, max_pages=8):
-    """搜索兜底：官方搜索接口被风控时，扫官方分类页按标题命中（并发）。"""
-    key = str(key or "").strip()
-    page = max(1, int(page or 1))
-    empty = {"page": page, "pagecount": 1, "limit": 0, "total": 0, "list": []}
-    if not key:
-        return empty
-    routes = [r for r, _n, _c in _HG_CONTENT_TYPES]
-    jobs = [(r, p) for r in routes for p in range(1, max_pages + 1)]
-
-    def work(rp):
-        r, p = rp
-        try:
-            return _hg_category_page(r, "", p).get("recommendList") or []
-        except Exception:
-            return []
-
-    hits = []
-    seen = set()
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-            for rows in ex.map(work, jobs):
-                for x in rows:
-                    if not isinstance(x, dict):
-                        continue
-                    nm = str(x.get("series_name") or x.get("series_title") or "")
-                    if key and key not in nm:
-                        continue
-                    it = _item(x)
-                    vid = str(it.get("vod_id") or "")
-                    if not vid or vid in seen:
-                        continue
-                    seen.add(vid)
-                    hits.append(it)
-    except Exception:
-        pass
-    if not hits:
-        return empty
-    per = 20
-    st = (page - 1) * per
-    chunk = hits[st:st + per]
-    return {
-        "page": page,
-        "pagecount": max(1, (len(hits) + per - 1) // per),
-        "limit": len(chunk),
-        "total": len(hits),
-        "list": chunk,
-    }
-
-
-# =============================================================================
-# 弹幕子系统（红果 App 评论 / 弹幕接口）
-#
-# 接口：POST https://api5-normal-lq.fqnovel.com/novel/commentapi/comment/list/{vid}/v1/
-#       body: business_param.book_id = 剧集 series_id, start_offset_time = 窗口起点(ms)
-#       返回 data.data_list[].comment.expand.offset_time（毫秒）与 .content.text
-#       按 30s 一个窗口顺序取，直到该窗口为空且 extra.next_query_danmaku_list_time > 0
-#       （说明已到片尾）。
-#
-# 签名：该接口不吃视频接口那套六神（gorgon/medusa），要的是 x-ladon + x-argus
-#       + x-ss-stub。ladon 是 34 轮 Feistel；argus 是 protobuf(25 字段) →
-#       Simon-64 分组 → 551 变体（魔数/异或/倒序）→ AES-128-CBC。
-#       下面的实现与 Hiker 版 JS 逐字节一致（同输入同随机数下 x-ladon / x-argus
-#       完全相等），因此同一份签名在 TVBox 的 Chaquopy 里也能直接用。
-# =============================================================================
-_DM_ENABLED = True          # 总开关：关掉则 playerContent 不再挂弹幕
-_DM_HOST = "api5-normal-lq.fqnovel.com"
-_DM_WINDOW_MS = 30000       # 每个取数窗口（毫秒）
-_DM_MAX_WINDOWS = 20        # 最多取 20 个窗口（约 10 分钟，覆盖短剧整集）
-_DM_TTL = 1800              # 弹幕缓存有效期（秒，只用于取到内容的成功结果）
-_DM_FAIL_TTL = 45          # 取失败的结果只压 45 秒，绝不把一次失败锁死半小时
-_DM_MIN_GAP = 0.28         # 两次弹幕请求之间的最小间隔（秒），削峰防接口限流
-_DM_PAGE_WORKERS = 2       # 每批并发的取数窗口数，降低瞬时并发
-_DM_RETRY_DELAY = 6.0      # 撞上限流后隔多久再补一次
-_DM_WAIT = 18               # 弹幕路由最多等取数完成多少秒
-_DM_IN_PLAYER = "list"      # playerContent 里 danmaku 字段形态: list / url / off
-_DM_PUSH_LOCAL = True       # 额外用壳的 127.0.0.1:9978/action 推一次（老壳兜底）
-_DM_SID_MAP: dict[str, str] = {}
-_DM_CACHE: dict[str, dict[str, Any]] = {}
-_DM_EVENTS: dict[str, threading.Event] = {}
-_DM_LOCKS = threading.Lock()
-_DM_POST_LOCK = threading.Lock()
-_DM_POST_LAST = 0.0
-_DM_PUSHED: dict[str, float] = {}
-_DM_STREAM_HIT: dict[str, float] = {}
-_DM_HIT: dict[str, float] = {}
-_DM_LAST_ERR = ""
-# ★ 切集弹幕(v0.16.11/无名影视同款修法): 壳子无感切集时复用首次进播放页解析的
-#   弹幕 URL, 每集虽重新 GET 但地址仍是第一集的 vid -> 一直是第一集弹幕。
-#   每集起播都会请求本机 /hg.mp4 且 query 带 vid, 这是最可靠的"当前集"信号。
-_DM_STREAM: dict = {"vid": "", "t": 0.0, "warm": ""}
-# 上一次 /hg_dm 请求 URL 里的 vid: 变了说明壳子重新解析过弹幕地址(新会话/换剧),
-# 此时旧的流标记必须作废, 否则会把上一部的集串过来。
-_DM_LAST_REQ: dict = {"vid": ""}
-
-_DM_AES_KEY = bytes.fromhex("d31e3718288a1027baab59f146a09a9c")
-_DM_AES_IV = bytes.fromhex("ea180a0336ed352fcd24e4d50018ae54")
-_DM_SIMON_KEY = bytes.fromhex("fc78e0a9657a0c748ce51559903ccf03510e51d3cff232d71343e88a321c5304")
-_DM_M551 = bytes.fromhex("f2f7fcfff2f7fcff")
-_DM_TAIL551 = bytes.fromhex("eafb2cfe8568519154")
-_DM_PREFIX551 = bytes.fromhex("f281")
-
-_DM_U32 = 0xFFFFFFFF
-
-
-# ---------------------------- SM3 ----------------------------
-_DM_SM3_IV = (0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
-              0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E)
-
-
-def _dm_rotl32(a: int, k: int) -> int:
-    k &= 31
-    if not k:
-        return a & _DM_U32
-    return ((a << k) | (a >> (32 - k))) & _DM_U32
-
-
-def _dm_sm3_cf(v: list, bl: bytes, off: int) -> list:
-    w = [((bl[off + i * 4] << 24) | (bl[off + i * 4 + 1] << 16) |
-          (bl[off + i * 4 + 2] << 8) | bl[off + i * 4 + 3]) & _DM_U32 for i in range(16)]
-    for j in range(16, 68):
-        xj = (w[j - 16] ^ w[j - 9] ^ _dm_rotl32(w[j - 3], 15)) & _DM_U32
-        w.append((xj ^ _dm_rotl32(xj, 15) ^ _dm_rotl32(xj, 23) ^
-                  _dm_rotl32(w[j - 13], 7) ^ w[j - 6]) & _DM_U32)
-    w1 = [(w[j] ^ w[j + 4]) & _DM_U32 for j in range(64)]
-    a, b, c, d, e, f, g, h = v
-    for j in range(64):
-        t = 0x79CC4519 if j < 16 else 0x7A879D8A
-        ss1 = _dm_rotl32((_dm_rotl32(a, 12) + e + _dm_rotl32(t, j % 32)) & _DM_U32, 7)
-        ss2 = ss1 ^ _dm_rotl32(a, 12)
-        if j < 16:
-            ff = a ^ b ^ c
-            gg = e ^ f ^ g
-        else:
-            ff = (a & b) | (a & c) | (b & c)
-            gg = (e & f) | (~e & g)
-        tt1 = (ff + d + ss2 + w1[j]) & _DM_U32
-        tt2 = (gg + h + ss1 + w[j]) & _DM_U32
-        d, c, b, a = c, _dm_rotl32(b, 9), a, tt1
-        h, g, f, e = g, _dm_rotl32(f, 19), e, (tt2 ^ _dm_rotl32(tt2, 9) ^ _dm_rotl32(tt2, 17)) & _DM_U32
-    return [(a ^ v[0]) & _DM_U32, (b ^ v[1]) & _DM_U32, (c ^ v[2]) & _DM_U32, (d ^ v[3]) & _DM_U32,
-            (e ^ v[4]) & _DM_U32, (f ^ v[5]) & _DM_U32, (g ^ v[6]) & _DM_U32, (h ^ v[7]) & _DM_U32]
-
-
-def _dm_sm3(data: bytes) -> bytes:
-    orig = len(data)
-    msg = bytearray(data)
-    msg.append(0x80)
-    reserve = (orig % 64) + 1
-    end = 56
-    if end < reserve:
-        end += 64
-    msg.extend(b"\0" * (end - reserve))
-    msg.extend(struct.pack(">Q", orig * 8))
-    v = list(_DM_SM3_IV)
-    for i in range(len(msg) // 64):
-        v = _dm_sm3_cf(v, msg, i * 64)
-    return b"".join(struct.pack(">I", x) for x in v)
-
-
-def _dm_sm3_prefix6(data: bytes) -> bytes:
-    return _dm_sm3(data)[:6]
-
-
-# -------------------- 64 位字运算（(hi, lo) 双 32 位） --------------------
-def _dm_u64le(b: bytes, off: int) -> tuple:
-    lo = (b[off] | b[off + 1] << 8 | b[off + 2] << 16 | b[off + 3] << 24) & _DM_U32
-    hi = (b[off + 4] | b[off + 5] << 8 | b[off + 6] << 16 | b[off + 7] << 24) & _DM_U32
-    return (hi, lo)
-
-
-def _dm_u64le_write(v: tuple, out: bytearray) -> None:
-    for j in range(8):
-        out.append(((v[1] >> (8 * j)) if j < 4 else (v[0] >> (8 * (j - 4)))) & 0xFF)
-
-
-def _dm_x64(a: tuple, b: tuple) -> tuple:
-    return (a[0] ^ b[0], a[1] ^ b[1])
-
-
-def _dm_add64(a: tuple, b: tuple) -> tuple:
-    lo = a[1] + b[1]
-    hi = a[0] + b[0] + (1 if lo > _DM_U32 else 0)
-    return (hi & _DM_U32, lo & _DM_U32)
-
-
-def _dm_not64(a: tuple) -> tuple:
-    return ((~a[0]) & _DM_U32, (~a[1]) & _DM_U32)
-
-
-def _dm_rotl64(a: tuple, n: int) -> tuple:
-    n = ((n % 64) + 64) % 64
-    if n == 0:
-        return (a[0], a[1])
-    if n == 32:
-        return (a[1], a[0])
-    if n < 32:
-        hi = ((a[0] << n) | (a[1] >> (32 - n))) & _DM_U32
-        lo = ((a[1] << n) | (a[0] >> (32 - n))) & _DM_U32
-    else:
-        m = n - 32
-        hi = ((a[1] << m) | (a[0] >> (32 - m))) & _DM_U32
-        lo = ((a[0] << m) | (a[1] >> (32 - m))) & _DM_U32
-    return (hi, lo)
-
-
-def _dm_rotr64(a: tuple, n: int) -> tuple:
-    return _dm_rotl64(a, (64 - (n % 64)) % 64)
-
-
-_DM_SZ_HI = 0x3DC94C3A
-_DM_SZ_LO = 0x046D678B
-
-
-def _dm_simon_zbit(k: int) -> int:
-    return (_DM_SZ_LO >> k) & 1 if k < 32 else (_DM_SZ_HI >> (k - 32)) & 1
-
-
-def _dm_simon_expand(k: list) -> list:
-    key = list(k)
-    for i in range(4, 72):
-        tmp = _dm_rotr64(key[i - 1], 3)
-        tmp = _dm_x64(tmp, key[i - 3])
-        tmp = _dm_x64(tmp, _dm_rotr64(tmp, 1))
-        key.append(_dm_x64(_dm_x64(_dm_not64(key[i - 4]), tmp),
-                           (0, (_dm_simon_zbit((i - 4) % 62) ^ 3) & _DM_U32)))
-    return key
-
-
-def _dm_simon_encrypt(pt: tuple, key: list) -> tuple:
-    x, x1 = pt[0], pt[1]
-    for i in range(72):
-        t = x1
-        r1 = _dm_rotl64(x1, 1)
-        r8 = _dm_rotl64(x1, 8)
-        f = (r1[0] & r8[0], r1[1] & r8[1])
-        x1 = _dm_x64(_dm_x64(x, f), _dm_x64(_dm_rotl64(x1, 2), key[i]))
-        x = t
-    return (x, x1)
-
-
-# ---------------------------- AES-CBC（无填充） ----------------------------
-def _dm_aes_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-    if not data:
-        return b""
-    if AES_BACKEND == "cryptography":
-        enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
-        return enc.update(data) + enc.finalize()
-    if AES_BACKEND == "pycryptodome":
-        return CryptoAES.new(key, CryptoAES.MODE_CBC, iv).encrypt(data)
-    if len(data) % 16:
-        data = data[:len(data) - (len(data) % 16)]
-    aes = _PureAES128(key)
-    prev = iv[:16].ljust(16, b"\0")
-    out = bytearray()
-    for i in range(0, len(data), 16):
-        block = bytes(a ^ b for a, b in zip(data[i:i + 16], prev))
-        enc = aes.encrypt_block(block)
-        out.extend(enc)
-        prev = enc
-    return bytes(out)
-
-
-def _dm_pkcs7(data: bytes) -> bytes:
-    n = 16 - (len(data) % 16)
-    return data + bytes([n]) * n
-
-
-# ---------------------------- protobuf 写入 ----------------------------
-class _DmPbuf:
-    """最小的 protobuf 编码器：字段顺序即写入顺序（与 JS 版 Pbuf 一致）。"""
-
-    def __init__(self) -> None:
-        self._fields: list = []
-        self._blobs: list = []
-
-    def v(self, idx: int, val: int) -> "_DmPbuf":
-        self._fields.append((idx, 0, int(val), 0))
-        return self
-
-    def _blob(self, idx: int, data: bytes) -> "_DmPbuf":
-        self._blobs.append(data)
-        self._fields.append((idx, 2, 0, len(self._blobs) - 1))
-        return self
-
-    def s(self, idx: int, text: Any) -> "_DmPbuf":
-        return self._blob(idx, str(text).encode("utf-8"))
-
-    def raw(self, idx: int, data: bytes) -> "_DmPbuf":
-        return self._blob(idx, data)
-
-    def pb(self, idx: int, sub: "_DmPbuf") -> "_DmPbuf":
-        return self._blob(idx, sub.to_buf())
-
-    def to_buf(self) -> bytes:
-        out = bytearray()
-        for idx, kind, val, ref in self._fields:
-            _dm_varint(out, idx * 8 + (kind & 7))
-            if kind == 0:
-                _dm_varint(out, val)
-            else:
-                blob = self._blobs[ref]
-                _dm_varint(out, len(blob))
-                out.extend(blob)
-        return bytes(out)
-
-
-def _dm_varint(out: bytearray, value: int) -> None:
-    value &= 0xFFFFFFFFFFFFFFFF
-    while value >= 128:
-        out.append((value % 128) | 128)
-        value //= 128
-    out.append(value % 128)
-
-
-# ---------------------------- argus / ladon ----------------------------
-def _dm_simon_padded(pb: bytes) -> bytes:
-    key = _dm_simon_expand([_dm_u64le(_DM_SIMON_KEY, 0), _dm_u64le(_DM_SIMON_KEY, 8),
-                            _dm_u64le(_DM_SIMON_KEY, 16), _dm_u64le(_DM_SIMON_KEY, 24)])
-    out = bytearray()
-    for i in range(len(pb) // 16):
-        off = i * 16
-        ct = _dm_simon_encrypt((_dm_u64le(pb, off), _dm_u64le(pb, off + 8)), key)
-        _dm_u64le_write(ct[0], out)
-        _dm_u64le_write(ct[1], out)
-    return bytes(out)
-
-
-def _dm_argus_encrypt(bean: "_DmPbuf") -> str:
-    pb = _dm_pkcs7(bean.to_buf())
-    un = _DM_M551 + _dm_simon_padded(pb) + _DM_TAIL551
-    buf = bytearray(un[:8])
-    for i in range(8, len(un)):
-        buf.append((un[i] ^ _DM_M551[i % 8]) & 0xFF)
-    buf.reverse()
-    body = _dm_pkcs7(bytes(buf) + b"ao")
-    return base64.b64encode(_DM_PREFIX551 + _dm_aes_cbc_encrypt(_DM_AES_KEY, _DM_AES_IV, body)).decode()
-
-
-def _dm_query_param(query: str, name: str) -> str:
-    text = str(query or "")
-    if text.startswith("?"):
-        text = text[1:]
-    if "#" in text:
-        text = text.split("#", 1)[0]
-    for part in text.split("&"):
-        if not part:
-            continue
-        key = part.split("=")
-        if key[0] == name:
-            return "=".join(key[1:]) if len(key) > 1 else ""
-    return ""
-
-
-def _dm_argus_sign(query: str, stub_hex: str, ts: int, aid: int, license_id: int,
-                   device_id: str, install_id: str = "", rand_field: int = 0) -> str:
-    if not rand_field:
-        rand_field = random.randint(1, 2147483647)
-    body_hash = _dm_sm3_prefix6(bytes.fromhex(stub_hex)) if stub_hex else _dm_sm3_prefix6(b"\0" * 16)
-    query_hash = _dm_sm3_prefix6(query.encode("utf-8")) if query else _dm_sm3_prefix6(b"\0" * 16)
-    bean = _DmPbuf()
-    bean.v(1, 1077940818).v(2, 2).v(3, rand_field)
-    bean.s(4, aid).s(5, device_id).s(6, license_id)
-    bean.s(7, _dm_query_param(query, "version_name"))
-    bean.s(8, "v04.04.05-ov-android").v(9, 134744640).raw(10, b"\0" * 8).v(11, 0)
-    bean.v(12, ts * 2)
-    bean.raw(13, body_hash).raw(14, query_hash)
-    bean.pb(15, _DmPbuf().v(1, 1).v(2, 1).v(3, 1).v(7, 0xC792ECCC))
-    bean.s(16, install_id).s(20, "none").v(21, 738)
-    bean.pb(23, _DmPbuf().s(1, "NX551J").v(2, 8196).v(4, 0x80E0D800))
-    bean.v(25, 2)
-    return _dm_argus_encrypt(bean)
-
-
-def _dm_ladon_expand(md5hex: str) -> bytearray:
-    ht = bytearray(288)
-    for i in range(min(32, len(md5hex))):
-        ht[i] = ord(md5hex[i])
-
-    def load(off: int) -> tuple:
-        lo = (ht[off] | ht[off + 1] << 8 | ht[off + 2] << 16 | ht[off + 3] << 24) & _DM_U32
-        hi = (ht[off + 4] | ht[off + 5] << 8 | ht[off + 6] << 16 | ht[off + 7] << 24) & _DM_U32
-        return (hi, lo)
-
-    temp = [load(0), load(8), load(16), load(24)]
-    b0, b8 = temp[0], temp[1]
-    temp = [temp[2], temp[3]]
-    for i in range(34):
-        x9 = b0
-        x8 = _dm_rotr64(b8, 8)
-        x8 = _dm_add64(x8, x9)
-        x8 = (x8[0], x8[1] ^ i)
-        temp.append(x8)
-        x8 = _dm_x64(x8, _dm_rotl64(x9, 3))
-        for j in range(8):
-            ht[(i + 1) * 8 + j] = ((x8[1] >> (8 * j)) if j < 4 else (x8[0] >> (8 * (j - 4)))) & 0xFF
-        b0 = x8
-        b8 = temp.pop(0)
-    return ht
-
-
-def _dm_ladon_block(ht: bytearray, src: bytearray, off: int) -> bytes:
-    d0 = ((src[off + 4] | src[off + 5] << 8 | src[off + 6] << 16 | src[off + 7] << 24) & _DM_U32,
-          (src[off] | src[off + 1] << 8 | src[off + 2] << 16 | src[off + 3] << 24) & _DM_U32)
-    d1 = ((src[off + 12] | src[off + 13] << 8 | src[off + 14] << 16 | src[off + 15] << 24) & _DM_U32,
-          (src[off + 8] | src[off + 9] << 8 | src[off + 10] << 16 | src[off + 11] << 24) & _DM_U32)
-    for i in range(34):
-        h0 = (ht[i * 8 + 4] | ht[i * 8 + 5] << 8 | ht[i * 8 + 6] << 16 | ht[i * 8 + 7] << 24) & _DM_U32
-        h1 = (ht[i * 8] | ht[i * 8 + 1] << 8 | ht[i * 8 + 2] << 16 | ht[i * 8 + 3] << 24) & _DM_U32
-        total = _dm_add64(d0, _dm_rotr64(d1, 8))
-        d1 = (h0 ^ total[0], h1 ^ total[1])
-        d0 = _dm_x64(d1, _dm_rotl64(d0, 3))
-    out = bytearray()
-    _dm_u64le_write(d0, out)
-    _dm_u64le_write(d1, out)
-    return bytes(out)
-
-
-def _dm_ladon_encrypt_raw(md5hex: str, data: bytes) -> bytes:
-    ht = _dm_ladon_expand(md5hex)
-    pad = 16 - (len(data) % 16)
-    src = bytearray(data) + bytes([pad]) * pad
-    out = bytearray()
-    for i in range(len(src) // 16):
-        out.extend(_dm_ladon_block(ht, src, i * 16))
-    return bytes(out)
-
-
-def _dm_ladon_encrypt(ts: int, license_id: int, aid: int, rand4: bytes) -> str:
-    data = ("%d-%d-%d" % (ts, license_id, aid)).encode("utf-8")
-    keygen = rand4 + str(aid).encode("utf-8")
-    enc = _dm_ladon_encrypt_raw(hashlib.md5(keygen).hexdigest(), data)
-    return base64.b64encode(rand4 + enc).decode()
-
-
-def _dm_sign_headers(query: str, body: bytes, device_id: str, install_id: str = "",
-                     aid: int = 8662, license_id: int = 1611921764) -> dict:
-    ts = int(time.time())
-    stub = hashlib.md5(body).hexdigest() if body else ""
-    headers = {
-        "x-ss-req-ticket": str(ts * 1000),
-        "x-khronos": str(ts),
-        "x-ladon": _dm_ladon_encrypt(ts, license_id, aid, bytes(random.getrandbits(8) for _ in range(4))),
-        "x-argus": _dm_argus_sign(query, stub, ts, aid, license_id, device_id, ""),
-    }
-    if stub:
-        headers["x-ss-stub"] = stub
-    return headers
-
-
-# ---------------------------- 取数 ----------------------------
-def _dm_query(device_id: str) -> str:
-    """评论接口的固定 query（与红果 App 7.3.9.32 一致）。"""
-    return (
-        "device_id=%s&ac=wifi&channel=xiaomi_8662_64&aid=8662"
-        "&app_name=novelread&version_code=73932&version_name=7.3.9.32"
-        "&device_platform=android&os=android&ssmix=a&device_type=23127PN0CC"
-        "&device_brand=xiaomi&language=zh&os_api=34&os_version=14"
-        "&manifest_version_code=73932&resolution=1200*2670&dpi=520"
-        "&update_version_code=73932&host_abi=arm64-v8a&dragon_device_type=phone"
-        "&pv_player=73932&compliance_status=0&need_personal_recommend=1"
-        "&player_so_load=1&is_android_pad_screen=0"
-    ) % device_id
-
-
-def _dm_page(vid: str, series_id: str, start_ms: int, device_id: str,
-             install_id: str = "") -> tuple[list, dict, dict]:
-    """取一个时间窗的弹幕，返回 (items, common_list_info, extra)。"""
-    payload = {
-        "business_param": {
-            "book_id": str(series_id),
-            "playlet_item_duration": 0,
-            "start_offset_time": int(start_ms),
-        },
-        "comment_source": 601,
-        "comment_type": 20,
-        "count": 90,
-        "group_id": str(vid),
-        "group_type": 30,
-        "server_channel": 1000,
-        "sort": 1,
-    }
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    query = _dm_query(device_id)
-    headers = {
-        "content-type": "application/json; charset=utf-8",
-        "User-Agent": "com.dragon.read",
-        "accept": "application/json",
-    }
-    headers.update(_dm_sign_headers(query, body, device_id, install_id))
-    url = "https://%s/novel/commentapi/comment/list/%s/v1/?%s" % (_DM_HOST, vid, query)
-    sess = requests.Session()
-    sess.trust_env = False
-    global _DM_POST_LAST
-    with _DM_POST_LOCK:
-        _gap = _DM_MIN_GAP - (time.time() - _DM_POST_LAST)
-        if _gap > 0:
-            try:
-                time.sleep(_gap)
-            except Exception:
-                pass
-        _DM_POST_LAST = time.time()
-    response = sess.post(url, data=body, headers=headers, timeout=20)
-    data = _json_response(response)
-    if isinstance(data, Mapping) and data.get("code") not in (0, None):
-        raise HongguoPluginError("弹幕接口 code=%s %s" % (data.get("code"), data.get("message") or ""))
-    payload_data = (data or {}).get("data") if isinstance(data, Mapping) else None
-    payload_data = payload_data if isinstance(payload_data, Mapping) else {}
-    items = []
-    for row in payload_data.get("data_list") or []:
-        if not isinstance(row, Mapping):
-            continue
-        comment = row.get("comment") or {}
-        common = (comment.get("common") or {}) if isinstance(comment, Mapping) else {}
-        text = str(((common.get("content") or {}).get("text")) or "").strip()
-        if not text:
-            continue
-        expand = (comment.get("expand") or {}) if isinstance(comment, Mapping) else {}
-        offset = expand.get("offset_time")
-        if offset is None:
-            offset = expand.get("offset")
-        try:
-            offset_ms = int(offset or 0)
-        except (TypeError, ValueError):
-            offset_ms = 0
-        stat = (comment.get("stat") or {}) if isinstance(comment, Mapping) else {}
-        items.append({
-            "text": text,
-            "ms": max(0, offset_ms),
-            "like": _int(stat.get("digg_count")),
-            "role": _int(expand.get("playlet_role_type")),
-        })
-    info = payload_data.get("common_list_info") or {}
-    extra = payload_data.get("extra") or {}
-    return items, info if isinstance(info, Mapping) else {}, extra if isinstance(extra, Mapping) else {}
-
-
-def _dm_fetch(vid: str, series_id: str, device_id: str, install_id: str = "") -> list:
-    """按 30s 窗口取整集弹幕（4 路并发，边取边判断片尾），返回按时间排序的 [{text, ms}]。"""
-    global _DM_LAST_ERR
-    items: list = []
-    seen: set = set()
-    windows = [i * _DM_WINDOW_MS for i in range(_DM_MAX_WINDOWS)]
-    empty_batches = 0
-    stop = False
-    try:
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=_DM_PAGE_WORKERS)
-    except Exception:
-        pool = None
-    try:
-        for base in range(0, len(windows), _DM_PAGE_WORKERS):
-            if stop:
-                break
-            batch = windows[base:base + _DM_PAGE_WORKERS]
-            if pool is None:
-                results = []
-                for start in batch:
-                    try:
-                        results.append(_dm_page(vid, series_id, start, device_id, install_id))
-                    except Exception as exc:
-                        if not _DM_LAST_ERR:
-                            _DM_LAST_ERR = str(exc)
-                        results.append(([], {}, {}))
-            else:
-                futures = [pool.submit(_dm_page, vid, series_id, start, device_id, install_id)
-                           for start in batch]
-                results = []
-                for future in futures:
-                    try:
-                        results.append(future.result(timeout=25))
-                    except Exception as exc:
-                        if not _DM_LAST_ERR:
-                            _DM_LAST_ERR = str(exc)
-                        results.append(([], {}, {}))
-            batch_empty = True
-            for page, _info, extra in results:
-                if page:
-                    batch_empty = False
-                    for item in page:
-                        key = (item["text"], item["ms"] // 500)
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        items.append(item)
-                try:
-                    next_ms = int(extra.get("next_query_danmaku_list_time") or 0)
-                except (TypeError, ValueError):
-                    next_ms = 0
-                # 空窗 + 片尾时间戳 => 本集已结束，后面窗口不用再问
-                if not page and next_ms > 0:
-                    stop = True
-            empty_batches = empty_batches + 1 if batch_empty else 0
-            if empty_batches >= 2:
-                break
-    finally:
-        if pool is not None:
-            try:
-                pool.shutdown(wait=False)
-            except Exception:
-                pass
-    items.sort(key=lambda x: x["ms"])
-    return items
-
-
-def _dm_rows(items: list) -> list:
-    """原始弹幕（含 ms）转成播放器行：time 秒 + type/color/text。"""
-    out = []
-    for row in items or []:
-        if not isinstance(row, Mapping):
-            continue
-        try:
-            ms = int(row.get("ms") or 0)
-        except (TypeError, ValueError):
-            ms = 0
-        text = str(row.get("text") or "").strip()
-        if not text:
-            continue
-        out.append({"time": round(ms / 10.0) / 100.0, "type": 1,
-                    "color": 16777215, "text": text})
-    return out
-
-
-def _dm_state(vid: str) -> dict:
-    with _DM_LOCKS:
-        return dict(_DM_CACHE.get(vid) or {})
-
-
-def _dm_set_state(vid: str, items: list, error: str = "") -> None:
-    with _DM_LOCKS:
-        _DM_CACHE[vid] = {"t": time.time(), "items": items, "error": error,
-                          "ttl": _DM_TTL if items else _DM_FAIL_TTL}
-        event = _DM_EVENTS.get(vid)
-    if event is not None:
-        event.set()
-
-
-def _dm_get(vid: str, series_id: str = "", device_id: str = "", install_id: str = "",
-            wait: float = 0, force: bool = False) -> dict:
-    """拿一集弹幕（带缓存 + 后台去重）。wait 秒内没取完就先返回当前状态。
-
-    force=True 时忽略缓存里「上次取失败」的结果，重新请求一次；
-    取到的内容仍然按 _DM_TTL 缓存，失败只按 _DM_FAIL_TTL 短存，避免一次限流就哑掉半小时。
-    """
-    vid = str(vid or "")
-    if not vid:
-        return {"items": [], "error": "missing vid"}
-    series_id = str(series_id or "")
-    if not series_id:
-        # 没有 series_id（book_id）时接口只会回 103001，别浪费请求
-        return {"items": [], "error": "no sid"}
-    with _DM_LOCKS:
-        state = dict(_DM_CACHE.get(vid) or {})
-        _ttl = float(state.get("ttl") or _DM_TTL)
-        _fresh = state and (time.time() - float(state.get("t") or 0)) < _ttl
-        if _fresh and not (force and not (state.get("items") or [])):
-            return state
-        event = _DM_EVENTS.get(vid)
-        need_spawn = event is None or event.is_set()
-        if need_spawn:
-            event = threading.Event()
-            _DM_EVENTS[vid] = event
-    if need_spawn:
-        def _worker():
-            err = ""
-            try:
-                items = _dm_fetch(vid, series_id, device_id, install_id)
-                if not items:
-                    err = _DM_LAST_ERR or "empty"
-                    # 一次取空多半是撞了接口限流，歇一会儿补一次再下结论
-                    if "103001" in err or "参数错误" in err:
-                        try:
-                            time.sleep(_DM_RETRY_DELAY)
-                        except Exception:
-                            pass
-                        items = _dm_fetch(vid, series_id, device_id, install_id)
-                        if items:
-                            err = ""
-            except Exception as exc:
-                items, err = [], str(exc)
-            _dm_set_state(vid, items, err)
-        threading.Thread(target=_worker, daemon=True).start()
-    if wait > 0:
-        try:
-            event.wait(wait)
-        except Exception:
-            pass
-    return _dm_state(vid)
-
-
-def _dm_stream_device() -> tuple[str, str]:
-    """给预热取数用的设备号：优先复用进程里正在用的那一对。"""
-    try:
-        pair = _working_device_pair()
-        if pair:
-            return pair.get("device_id", ""), pair.get("install_id", "")
-    except Exception:
-        pass
-    return "", ""
-
-
-def _dm_mark_stream(vid: str) -> None:
-    """本机 /hg.mp4 收到请求 = 这一集真正起播。记下当前集并后台预热它的弹幕。
-
-    切集时弹幕 GET 通常比起播晚十几秒，这里提前把取数跑起来，
-    等壳子来拉旧 URL 时基本已有数据，/hg_dm 只需短等而不是干等 18s。
-    """
-    vid = _text(vid).strip()
-    if not _DM_ENABLED or not vid.isdigit():
-        return
-    sid = _dm_series_of(vid)
-    with _DM_LOCKS:
-        changed = _DM_STREAM.get("vid") != vid
-        _DM_STREAM["vid"] = vid
-        _DM_STREAM["t"] = time.time()
-        do_warm = bool(changed and sid and _DM_STREAM.get("warm") != vid)
-        if do_warm:
-            _DM_STREAM["warm"] = vid
-    if do_warm:
-        try:
-            did, iid = _dm_stream_device()
-            _dm_get(vid, sid, did, iid, wait=0)
-        except Exception:
-            pass
-
-
-def _dm_remember_series(vid: str, series_id: str) -> None:
-    if not vid or not series_id:
-        return
-    _DM_SID_MAP[str(vid)] = str(series_id)
-
-
-def _dm_series_of(vid: str) -> str:
-    return str(_DM_SID_MAP.get(str(vid or "")) or "")
-
-
-def _dm_series_load() -> None:
-    """弹幕 vid→剧集 映射只留在进程内存：按用户要求不读也不写本地 json 文件。"""
-    return
-
-
-def _dm_series_save() -> None:
-    """只保留进程内映射（_DM_SID_MAP）：按用户要求不落盘，不生成 series_map.json。"""
-    return
-
-
-def _dm_xml_escape(text: str) -> str:
-    return (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            .replace('"', "&quot;").replace("'", "&apos;"))
-
-
-def _dm_to_xml(chat_id: str, items: list) -> bytes:
-    """B 站 XML 弹幕格式，DanmakuFlameMaster / 各壳原生支持。"""
-    body = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        "<i><chatserver>hongguo</chatserver><chatid>%s</chatid><mission>0</mission>"
-        "<maxlimit>99999</maxlimit><state>0</state><real_name>0</real_name><source>k-v</source>"
-        % _dm_xml_escape(chat_id),
-    ]
-    for row in _dm_rows(items):
-        body.append('<d p="%.2f,1,25,%d,0,0,0,0">%s</d>'
-                    % (float(row["time"]), int(row["color"]), _dm_xml_escape(row["text"])))
-    body.append("</i>")
-    return "".join(body).encode("utf-8")
-
-
-def _dm_to_json(items: list) -> bytes:
-    return json.dumps(_dm_rows(items), ensure_ascii=False).encode("utf-8")
-
-
-def _dm_push_local(url: str, vid: str) -> None:
-    """老壳可能不读 playerContent.danmaku，用壳自己的本地接口补推一次。
-
-    短剧预载会在上一集还在播时先把下一集的 playerContent 要来（也会走到这里），
-    若当场就推，等于把下一集的弹幕源塞给正在播的这一集，切过去后壳反而不再来取。
-    所以推迟到「别的集已经几秒没有取流、这一集也没被播放器自己取过弹幕」时才推，
-    并且允许同一集隔一段时间重推（不再是一集一辈子一次）。
-    """
-    if not _DM_PUSH_LOCAL or not url or not vid:
-        return
-    now = time.time()
-    if now - float(_DM_PUSHED.get(vid) or 0) < 240:
-        return
-    _DM_PUSHED[vid] = now
-
-    def _run():
-        try:
-            from urllib.parse import quote as _quote
-            for _i in range(8):
-                time.sleep(4.0)
-                if _DM_HIT.get(vid, 0) > time.time() - 30:
-                    return          # 播放器自己来取过了，不必推
-                _others = [t for k, t in list(_DM_STREAM_HIT.items()) if k != vid]
-                if _others and max(_others) > time.time() - 4.0:
-                    continue        # 还有别的集在取流，说明在预载/还没切过来
-                target = "http://127.0.0.1:9978/action?do=refresh&type=danmaku&path=" + _quote(url, safe="")
-                session = requests.Session()
-                session.trust_env = False
-                session.get(target, timeout=3)
-                return
-        except Exception:
-            pass
-    try:
-        threading.Thread(target=_run, daemon=True).start()
-    except Exception:
-        pass
-
-
-# v51 兼容的 derive_content_key：新算法优先，老算法兜底。
-# 2026-11-24: v51preload 的 spade 用 payload 封装（seed 85/250），老算法(85/246)解不出。
-def derive_content_key(spade_b64: str) -> bytes:
-    try:
-        direct = _spade_direct(spade_b64)
-        if direct:
-            return direct
-        payload = _spade_payload(spade_b64)
-        if payload:
-            direct = _spade_direct(payload)
-            if direct:
-                return direct
-    except Exception:
-        pass
-    return _derive_content_key_legacy(spade_b64)
-
-
-class Spider(_BaseSpider):
-    def __init__(self):
-        self.device_id = str(random.randint(10**17, 10**18 - 1))
-        self.install_id = str(random.randint(10**17, 10**18 - 1))
-
-    def _adopt_working_pair(self):
-        pair = _working_device_pair()
-        if pair is not None:
-            self.device_id = pair["device_id"]
-            self.install_id = pair["install_id"]
-
-    def getName(self):
-        return "红果短剧"
-
-    def isVideoFormat(self, url):
-        u = str(url or "").lower()
-        return (".mp4" in u) or ("video_mp4" in u) or ("m3u8" in u) or ("mime_type=video" in u) or ("qznovelvod" in u)
-
-    def manualVideoCheck(self):
-        return False
-
-    def getDependence(self):
-        return []
-
-    def download(self, path, url):
-        return ""
-
-    def liveContent(self):
-        return {}
-
-    def isVPAYard(self, flag):
-        return False
-
-    def action(self, action):
-        return ""
-
-    def init(self, extend=""):
-        # 每次源实例使用随机合法设备标识；不依赖用户私有配置。
-        try:
-            _hg_cache_cleanup(False)
-        except Exception:
-            pass
-        try:
-            _dm_series_load()
-        except Exception:
-            pass
-        return None
-
-    def _danmaku_payload(self, port: int, vid: str) -> dict:
-        """把本机弹幕地址挂进 playerContent，并顺手预热取数。"""
-        if not _DM_ENABLED or not port:
-            return {}
-        sid = _dm_series_of(vid)
-        if not sid:
-            try:
-                _dm_series_load()
-                sid = _dm_series_of(vid)
-            except Exception:
-                sid = ""
-        if not sid:
-            # 剧集映射还没建立（没走过 detailContent），这集先不挂弹幕
-            return {}
-        query = urlencode({
-            "vid": vid,
-            "sid": sid,
-            "fmt": "xml",
-            "did": self.device_id or "",
-            "iid": self.install_id or "",
-        })
-        url = "http://127.0.0.1:%d/hg_dm?%s" % (port, query)
-        # 不在这里预取弹幕：短剧预载会提前替下一集调 playerContent，
-        # 于是两集弹幕请求在几百毫秒内挤在一起，最容易撞上接口限流（code=103001），
-        # 一旦那次失败被当成结论，切过去就再没有弹幕了。改由播放器真来取 /hg_dm 时再拉。
-        _dm_push_local(url, vid)
-        label = "红果弹幕"
-        if _DM_IN_PLAYER == "url":
-            return {"danmaku": url}
-        if _DM_IN_PLAYER == "list":
-            return {"danmaku": [{"name": label, "url": url}]}
-        return {}
-
-    def destroy(self):
-        try:
-            _hg_cache_cleanup(False)
-        except Exception:
-            pass
-
-    def homeContent(self, filter):
-        """分类=短剧/漫剧/AI剧/男频/女频；短剧/漫剧/AI剧走官网，男女频走 App 后端。"""
-        class_list = [{"type_id": k, "type_name": n} for k, n, _ in _HG_CONTENT_TYPES]
-        filters = {}
-        for k, _n, cats in _HG_CONTENT_TYPES:
-            if len(cats) > 1:
-                filters[k] = [{
-                    "key": "cat",
-                    "name": "分类",
-                    "value": [{"n": nm, "v": v} for v, nm in cats],
-                }]
-        vlist = []
-        try:
-            vlist = _hg_home_sections()
-        except Exception:
-            vlist = []
-        try:
-            _hg_prefetch([x.get("vod_id") for x in vlist], 6)
-        except Exception:
-            pass
-        return {"class": class_list, "filters": filters, "list": vlist}
-
-    def categoryContent(self, tid, pg, filter, extend):
-        """走官方分类页 /category/{route}/{item}?page=N，标题取官方 series_name。"""
-        try:
-            page = max(1, int(pg))
-        except (TypeError, ValueError):
-            page = 1
-        route = _hg_route_of(tid)
-        ext = {}
-        if isinstance(extend, str) and extend:
-            try:
-                ext = json.loads(extend)
-            except Exception:
-                ext = {}
-        elif isinstance(extend, dict):
-            ext = dict(extend)
-        cat = str(ext.get("cat") or ext.get("分类") or "").strip()
-        if isinstance(filter, dict):
-            f2 = str(filter.get("cat") or filter.get("分类") or "").strip()
-            if f2 and not cat:
-                cat = f2
-        if cat in ("all", "全部", "0", "all_cat"):
-            cat = ""
-        # 2026-11-16: 男频/女频走 App 后端 gender 筛选（官网 SSR 无对应路由）。
-        if route == "male":
-            cards, total, pages = _app_category_list("short_play", page, gender=["1"])
-            return {"page": page, "pagecount": pages, "limit": len(cards),
-                    "total": total, "list": _hg_cat_list(cards)}
-        if route == "female":
-            cards, total, pages = _app_category_list("short_play", page, gender=["0"])
-            return {"page": page, "pagecount": pages, "limit": len(cards),
-                    "total": total, "list": _hg_cat_list(cards)}
-        if route == "ai":
-            route = "ai-drama"  # 官网 AI 剧路由
-        try:
-            p = _hg_category_page(route, cat, page)
-        except Exception:
-            p = _hg_category_page("real-drama", cat, page)
-        rows = p.get("recommendList") or []
-        page_data = p.get("pagination") or {}
-        return {
-            "page": page,
-            "pagecount": int(page_data.get("totalPages") or 1),
-            "limit": len(rows),
-            "total": int(page_data.get("total") or len(rows)),
-            "list": _hg_cat_list(rows),
-        }
-
-    def searchContent(self, key, quick=False, pg="1"):
-        try:
-            page = max(1, int(pg))
-        except (TypeError, ValueError):
-            page = 1
-        key = str(key or "").strip() or "短剧"
-        # 漫剧相关搜索走关键词轮换，提升翻页体验
-        if key in ("漫剧", "动漫短剧"):
-            return _search_by_keywords(_MANJU_KEYWORDS, page)
-
-        # v0.9.3-beta.5 App 搜索优先：官网 /api/search/result 已失效。
-        try:
-            _items, _more = _app_search_v093(key, page)
-            if _items:
-                return {"page": page, "pagecount": page + 1 if _more else page,
-                        "limit": len(_items), "total": len(_items) * page, "list": _items}
-        except Exception:
-            pass
-        p = _search_loader(key, page)
-        rows = p.get("searchList") or []
-        if not rows:
-            # 官方搜索风控不可用时，扫官方分类页按标题命中兜底
-            scanned = _hg_search_scan(key, page)
-            if scanned.get("list"):
-                return scanned
-        try:
-            total = int(p.get("totalCount") or 0)
-        except Exception:
-            total = 0
-        try:
-            total_pages = int(p.get("totalPages") or 1)
-        except Exception:
-            total_pages = 1
-        out = []
-        seen = set()
-        for x in rows:
-            it = _item(x)
-            vid = str(it.get("vod_id") or "")
-            if not vid or vid in seen:
-                continue
-            seen.add(vid)
-            out.append(it)
-        if not total:
-            total = len(out)
-        try:
-            _hg_prefetch([x.get("vod_id") for x in out], 2)
-        except Exception:
-            pass
-        return {
-            "page": page,
-            "pagecount": max(1, min(50, total_pages if total_pages else 1)),
-            "limit": len(out),
-            "total": total,
-            "list": out,
-        }
-
-
-    def detailContent(self, ids):
-        sid = str(ids[0] if isinstance(ids, (list, tuple)) else ids)
-        sid = sid.replace("hg-series-v1:", "")
-        # App 直连只作为 _hg_sd 的数据源（见 _hg_sd），线路组装仍走下面的按季逻辑。
-        s = {}
-        seasons = []
-        # 磁盘缓存（6 小时）：同一部剧二次进入零请求
-        try:
-            _c = _hg_disk_load().get(sid)
-            if isinstance(_c, dict) and _c.get("v") == 3 and time.time() - float(_c.get("ts") or 0) < (
-                    12 * 3600 if len(_c.get("seasons") or []) > 1 else 24 * 3600):
-                seasons = [(int(x.get("no") or 0), x.get("sd") or {})
-                           for x in (_c.get("seasons") or []) if isinstance(x, dict)]
-                for _no, _d in seasons:
-                    if str(_d.get("series_id") or u"") == sid:
-                        s = _d
-                        break
-                if not s:
-                    s = _c.get("self") or {}
-        except Exception:
-            s = {}
-            seasons = []
-        if not s:
-            s = _hg_sd(sid)
-            try:
-                seasons = _hg_seasons(sid, s)
-            except Exception:
-                seasons = [(0, s)]
-            try:
-                _all = _hg_disk_load()
-                _payload = {"v": 3, "ts": time.time(), "self": _hg_slim(s),
-                            "seasons": [{"no": no, "sd": _hg_slim(d)} for no, d in seasons]}
-                _all[sid] = _payload
-                # 同组的其它季也各存一份，从搜索直接点别的季也能零请求命中
-                for _no, _d in seasons:
-                    _xid = str(_d.get("series_id") or "")
-                    if _xid and _xid != sid:
-                        _all[_xid] = _payload
-                _hg_disk_save(_all)
-            except Exception:
-                pass
-        vids = s.get("vid_list") or []
-        actors = [str(x.get("nickname")) for x in (s.get("celebrities") or []) if isinstance(x, dict) and x.get("nickname")]
-        # 弹幕映射：把每一季的每一集都登记到本剧
-        try:
-            _dm_series_load()
-            for _no, _d in seasons:
-                for _one in (_d.get("vid_list") or []):
-                    _dm_remember_series(_one, sid)
-            for _one in vids:
-                _dm_remember_series(_one, sid)
-            _dm_series_save()
-        except Exception:
-            pass
-        play_from = []
-        play_url = []
-        if len(seasons) > 1:
-            # 多季：一季一条线路，画质固定超清（1080），线路名「第一季 超清」
-            used = set()
-            # 季号 → 线路名：按季号排位命名，没季号的按它在序列里的位次补
-            seq = sorted(seasons, key=lambda t: (t[0] if t[0] else 1))
-            label_of = {}
-            for i, (no, d) in enumerate(seq, 1):
-                label_of[id(d)] = u"第%s季" % _hg_cn(no if no else i)
-            # 当前点进来的那一季排第一，壳默认选中的就是它，避免点第五季却落在第一季上
-            def _is_self(d):
-                if d is s:
-                    return True
-                return str(d.get("series_id") or u"") == str(sid)
-            ordered = [x for x in seq if _is_self(x[1])] + [x for x in seq if not _is_self(x[1])]
-            for no, d in ordered:
-                evids = [str(v) for v in (d.get("vid_list") or []) if str(v).isdigit()]
-                if not evids or tuple(evids) in used:
-                    continue
-                used.add(tuple(evids))
-                label = (label_of.get(id(d), u"红果") + u"·恒轩")
-                if label in play_from:
-                    label = label + u"2"
-                eps = "#".join(
-                    "%d%s%s%s:%s" % (i + 1, "$", EPISODE_PREFIX, "1080", v)
-                    for i, v in enumerate(evids)
-                )
-                play_from.append(label)
-                play_url.append(eps)
-        if not play_from:
-            # 单季：大剧集(>200集)只出一条线路，避免 画质档位×集数 撑爆壳导致详情页卡死。
-            # 用小包场景(100~180集)继续给多档画质；超长剧(如1000集)收敛为单条超清线路。
-            if len(vids) > 200:
-                eps = "#".join(
-                    "%d%s%s%s:%s" % (i + 1, "$", EPISODE_PREFIX, "1080", str(v))
-                    for i, v in enumerate(vids)
-                )
-                play_from.append(u"超清")
-                play_url.append(eps)
-            else:
-                for q, line_name in _HG_QUALITY_LINES:
-                    eps = "#".join(
-                        "%d%s%s%s%s:%s" % (i + 1, "$", EPISODE_PREFIX, q, "", str(v))
-                        for i, v in enumerate(vids)
-                    )
-                    play_from.append(line_name)
-                    play_url.append(eps)
-        # 弹幕映射补齐：详情命中磁盘缓存时，上面登记 vid 的那段会被跳过，
-        # 导致 playerContent 里算不出 sid、弹幕字段直接消失。这里按最终播放列表补一遍。
-        try:
-            _seen_vid = set()
-            for _grp in play_url:
-                for _ep in str(_grp or "").split("#"):
-                    if "$" in _ep:
-                        _v = _ep.rsplit("$", 1)[-1].strip()
-                        if _v and _v not in _seen_vid:
-                            _seen_vid.add(_v)
-                            _dm_remember_series(_v, sid)
-            if _seen_vid:
-                _dm_series_save()
-        except Exception:
-            pass
-        return {"list": [{"vod_id": sid, "vod_name": str(s.get("series_name") or ""), "vod_pic": str(s.get("series_cover") or ""), "vod_year": "", "vod_area": "", "vod_director": "", "vod_actor": ",".join(actors), "vod_content": str(s.get("series_intro") or ""), "vod_remarks": str(s.get("episode_right_text") or ""), "vod_play_from": "$$$".join(play_from), "vod_play_url": "$$$".join(play_url)}]}
-
-    def playerContent(self, flag, id, vipFlags=None):
-        self._adopt_working_pair()
-        # 从线路名（flag，如“红果超清/红果高清”）与集 token 双路解析清晰度。
-        # token 已是 'hg-episode-v1:<q>:<vid>'，flag 用于旧壳只传线路名时兜底。
-        token_q, vid = _split_episode_token(id)
-        line_q = "1080"
-        for name_key, candidate_q in _QUALITY_LINE_NAME_TO_Q.items():
-            if name_key in str(flag or ""):
-                line_q = candidate_q
-                break
-        q = line_q if token_q == "1080" and str(flag) else token_q
-        q = q if q in _QUALITY_LINE_NAME_TO_Q else "1080"
-        if not str(vid).isdigit():
-            return {
-                "parse": 1,
-                "jx": 0,
-                "playUrl": "",
-                "url": SITE + "/",
-                "header": {"User-Agent": UA},
-            }
-        # 取流优先级：本机 Range 流服务 > 上游直通直链 > 壳代理。
-        # 壳代理（fongmi / OK影视 的 /proxy?do=py）实测会忽略 Range：对 bytes=0-1023
-        # 也回 200 + 整片 + chunked，既无 Content-Range 也无 Accept-Ranges，且必须
-        # 等整片下载 + CENC 解密完成后才吐首字节（单集 12~17MB，实测 8.7s / 16.3s，
-        # 超过播放器默认 8s 读超时）。首集常因缓存或重试侥幸起播，切到第二集时播放器
-        # 按新 URL 重新请求即超时失败，表现为“第 1 集能放、第 2 集不能放”。
-        # 本机流服务支持 206 / Content-Range / Accept-Ranges，首字节约 1s，切集稳定。
-        # 会话构建（取 video_model + 拉 moov）在冷启动时约 3~18s，若等到播放器连上来
-        # 才建会话，响应头会被拖延到读超时。这里先建好会话再交 URL。
-        # 2026-11-25: 若本机正在运行短剧播放器.exe, 它的本地高清代理用新签名
-        # 取流+解密, 输出标准 MP4。优先走它, 一劳永逸绕开上游签名升级。
-        cfg = {"device_id": self.device_id or "", "install_id": self.install_id or ""}
-        session = None
-        try:
-            session = _stream_session(vid, cfg, q)
-        except Exception:
-            session = None
-        # 2026-11-24: App 取流链路(v51/v5/tab/direct)因上游频率限制或封禁全部回空时,
-        # 先用官网公开兜底接口拿完整 360p H.264 MP4(非 10 秒 SEO 试看), 保证能播完整正片。
-        # 本机流服务/壳代理都依赖 session, 无 session 时它们只会拿到空流 -> 不能播放。
-        if session is None and str(vid).isdigit():
-            try:
-                _web_full = _web_fallback_url(str(vid))
-            except Exception:
-                _web_full = ""
-            if _web_full:
-                try:
-                    _hgv5_log("play %s -> web full fallback (360p 完整片源)" % vid)
-                except Exception:
-                    pass
-                return {
-                    "parse": 0, "jx": 0, "playUrl": "", "url": _web_full,
-                    "header": {"User-Agent": _WEBFB_UA, "Referer": _WEBFB_ORIGIN + "/"},
-                }
-
-        def _try_start_server(wait):
-            # 启本机服务对弹幕(直通路)/中转(CENC路)是加分项而非前提；宿主环境禁止
-            # bind 127.0.0.1 时 _start_stream_server 可能挂起，放线程里限时等，
-            # 拿不到端口就放弃，绝不让播放器干等。
-            box = {}
-            def _run():
-                try:
-                    box["port"] = _start_stream_server()
-                except Exception:
-                    pass
-            t = threading.Thread(target=_run, daemon=True)
-            t.start()
-            t.join(wait)
-            return box.get("port", 0)
-
-        # 直通流（上游本来就是标准 hvc1/avc1 未加密）：本机服务起不来时可以直接把
-        # 上游 https 直链交给播放器，播放器自己发 Range，不会卡在“正在获取播放信息”。
-        plain_url = ""
-        if isinstance(session, _PlainSession):
-            plain_url = session.url or ""
-
-        port = _try_start_server(1.5 if plain_url else 3.0)
-        if port:
-            query = urlencode(
-                {
-                    "vid": vid,
-                    "q": q,
-                    "did": self.device_id or "",
-                    "iid": self.install_id or "",
-                }
-            )
-            result = {
-                "parse": 0,
-                "jx": 0,
-                "playUrl": "",
-                "url": "http://127.0.0.1:%d/hg.mp4?%s" % (port, query),
-                "header": {"User-Agent": UA},
-            }
-            try:
-                result.update(self._danmaku_payload(port, vid))
-            except Exception:
-                pass
-            return result
-        # 本机服务不可用（宿主禁 bind 127.0.0.1）：直通流直接交上游直链。
-        if plain_url:
-            return {
-                "parse": 0,
-                "jx": 0,
-                "playUrl": "",
-                "url": plain_url,
-                "header": {"User-Agent": MEDIA_UA},
-            }
-        # 回退：壳代理（保留壳自带的 do=py，不要覆盖 do）
-        proxy = ""
-        try:
-            if hasattr(self, "getProxyUrl"):
-                proxy = (self.getProxyUrl() or "").strip()
-        except Exception:
-            proxy = ""
-        if proxy:
-            sep = "&" if "?" in proxy else "?"
-            url = proxy + sep + urlencode(
-                {
-                    "vid": vid,
-                    "q": q,
-                    "hg": "cenc",
-                    "did": self.device_id or "",
-                    "iid": self.install_id or "",
-                }
-            )
-            return {
-                "parse": 0,
-                "jx": 0,
-                "playUrl": "",
-                "url": url,
-                "header": {
-                    "User-Agent": MEDIA_UA,
-                    "Referer": "https://novel.snssdk.com/",
-                },
-            }
-        return {
-            "parse": 1,
-            "jx": 0,
-            "playUrl": "",
-            "url": SITE + "/",
-            "header": {"User-Agent": UA},
-        }
-
-
-    def proxy(self, param):
-        """部分壳调用 proxy 而不是 localProxy。"""
-        return self.localProxy(param)
-
-    def localProxy(self, param):
-        """壳本地代理：优先读缓存；无原生 AES 时避免一上来就解 1080 整集导致超时失败。"""
-        import traceback
-        param = param or {}
-        self._adopt_working_pair()
-        vid = str(
-            param.get("vid")
-            or param.get("id")
-            or param.get("mediaId")
-            or ""
-        ).strip()
-        if not vid or not str(vid).isdigit():
-            for _key, value in param.items():
-                text = str(value or "").strip()
-                if text.isdigit() and len(text) >= 10:
-                    vid = text
-                    break
-        if not vid:
-            return [400, "text/plain; charset=utf-8", b"missing vid"]
-
-        try:
-            cfg = {
-                "device_id": str(param.get("did") or self.device_id or ""),
-                "install_id": str(param.get("iid") or self.install_id or ""),
-            }
-            user_q = str(param.get("q") or param.get("quality") or "").strip()
-            # 有原生 AES：优先 1080；纯 Python AES 很慢：先 720 保证能播，再尝试更高
-            if user_q:
-                order = [user_q, "1080", "720", "480", "360"]
-            elif _aes_is_fast():
-                order = ["1080", "720", "480", "360"]
-            else:
-                order = ["720", "480", "1080", "360"]
-            # dedupe
-            seen_q = set()
-            quals = []
-            for q in order:
-                if q and q not in seen_q:
-                    seen_q.add(q)
-                    quals.append(q)
-
-            # 缓存命中直接返回。用户指定线路清晰度(user_q)时，只认该清晰度缓存，
-            # 不能回退命中其它清晰度缓存（否则请求480会拿到360内容）。
-            if user_q:
-                primary = [user_q]
-            else:
-                primary = quals
-            for q in primary:
-                cached = _hg_cache_get(vid, q)
-                if cached and _hg_cached_ok(cached):
-                    return [200, "video/mp4", cached]
-
-            model = None
-            rows = None
-            for _round in range(4):
-                try:
-                    model = _video_model(vid, cfg)
-                except Exception as err:
-                    if not _is_empty_model_error(err) or _round >= 3:
-                        raise
-                    pair = _rotate_stream_device()
-                    cfg = {"device_id": pair["device_id"], "install_id": pair["install_id"]}
-                    self.device_id = pair["device_id"]
-                    self.install_id = pair["install_id"]
-                    continue
-                rows = _video_list_from_model(model)
-                if rows:
-                    break
-                if _round >= 3:
-                    break
-                pair = _rotate_stream_device()
-                cfg = {"device_id": pair["device_id"], "install_id": pair["install_id"]}
-                self.device_id = pair["device_id"]
-                self.install_id = pair["install_id"]
-            if not rows:
-                return [500, "text/plain; charset=utf-8", b"empty video list"]
-
-            last_err = None
-            for wanted in quals:
-                try:
-                    # 再查一次该清晰度缓存（model 解析后）
-                    cached = _hg_cache_get(vid, wanted)
-                    if cached and _hg_cached_ok(cached):
-                        return [200, "video/mp4", cached]
-
-                    if _hg_is_bytevc2(rows):
-                        # 只认这一档自己验过的标准 hvc1 直通流；encv 是加密壳，不能直接回吐
-                        try:
-                            plain_sess = _hg_plain_session(model, wanted, True)
-                        except Exception:
-                            plain_sess = None
-                        if plain_sess is not None:
-                            body = b""
-                            try:
-                                body = _multi_download(
-                                    plain_sess.url,
-                                    headers={"User-Agent": MEDIA_UA, "Referer": "https://novel.snssdk.com/"},
-                                    timeout=150 if _aes_is_fast() else 120,
-                                    workers=4,
-                                )
-                            except Exception as dl_err:
-                                last_err = "plain download failed q=%s err=%s" % (wanted, dl_err)
-                                body = b""
-                            _i = body.find(b"stsd") if body else -1
-                            if body and (_i < 0 or body[_i + 16 : _i + 20] in _DECODABLE_ENTRIES):
-                                try:
-                                    _hg_cache_put(vid, wanted, body)
-                                except Exception:
-                                    pass
-                                return [200, "video/mp4", body]
-
-                    _, item = _select_quality(rows, wanted)
-                    url = _media_url(item)
-                    spade = _spade_value(item)
-                    if not url or not spade:
-                        last_err = "missing url/spade q=%s" % wanted
-                        continue
-                    try:
-                        key_seed = _key_seed_from_model(model)
-                        if key_seed:
-                            url = _decrypt_spade_url(url, key_seed)
-                    except Exception:
-                        pass
-
-                    # 下载超时：纯 AES 环境更短，避免壳端空等后失败
-                    dl_timeout = 150 if _aes_is_fast() else 90
-                    media_headers = {
-                        "User-Agent": MEDIA_UA,
-                        "Referer": "https://novel.snssdk.com/",
-                    }
-                    try:
-                        body = _multi_download(
-                            url,
-                            headers=media_headers,
-                            timeout=dl_timeout,
-                            workers=4 if _aes_is_fast() else 3,
-                        )
-                    except Exception as dl_err:
-                        last_err = "download failed q=%s err=%s" % (wanted, dl_err)
-                        continue
-                    if not body:
-                        last_err = "empty body q=%s" % wanted
-                        continue
-
-                    # 纯 AES 且体积过大时跳过超大 1080，减少必超时
-                    if (not _aes_is_fast()) and wanted in ("1080", "4k") and len(body) > 45 * 1024 * 1024:
-                        last_err = "skip large %s without native AES size=%s" % (wanted, len(body))
-                        continue
-
-                    plain = decrypt_mp4_cenc(body, derive_content_key(spade))
-                    if len(plain) < 64 or (b"ftyp" not in plain[:64] and b"moov" not in plain[:4096]):
-                        last_err = "bad mp4 after decrypt q=%s" % wanted
-                        continue
-                    # 视轨校验：个别清晰度解出来只有音轨，换下一个清晰度，避免播出「只有声音」的片
-                    _mo, _ms = _find_box(memoryview(plain), b"moov", 0)
-                    if _mo >= 0 and _ms > 8 and not _moov_has_video_track(bytes(plain[_mo : _mo + _ms])):
-                        last_err = "no video track q=%s" % wanted
-                        continue
-                    try:
-                        _hg_cache_put(vid, wanted, plain)
-                    except Exception:
-                        pass
-                    return [200, "video/mp4", plain]
-                except Exception as one_err:
-                    last_err = "%s q=%s" % (one_err, wanted)
-                    continue
-
-            msg = "hg localProxy failed: %s" % last_err
-            return [500, "text/plain; charset=utf-8", msg.encode("utf-8")]
-        except Exception as exc:
-            msg = "hg localProxy failed: %s\n%s" % (exc, traceback.format_exc())
-            return [500, "text/plain; charset=utf-8", msg.encode("utf-8")]
-
-
-# ===== v0.9.3-beta.5 App 搜索：GET /reading/bookapi/search/tab/v =====
-# 上游规则：未注册设备恒回 HTTP 200 + 0 字节；注册过的设备回 code=0 + search_tabs。
-# 每页 10 条请求、过滤后通常 6 条短剧；翻页靠 next_offset / passback / search_id。
-_APP_SEARCH_CTX: dict = {}
-
-def _app_search_v093(keyword, page=1):
-    """返回 (TVBox vod 卡片列表, has_more)。失败返回 ([], False) 由旧链兜底。"""
-    kw = _text(keyword)[:30]
-    if not kw:
-        return [], False
-    try:
-        page = max(1, int(page))
-    except (TypeError, ValueError):
-        page = 1
-    dev = _v51_dev()
-    if dev.get("reg") != 1:
-        return [], False
-    devices = {
-        "device_id": _text(dev.get("did")), "iid": _text(dev.get("iid")),
-        "install_id": _text(dev.get("iid")),
-        "device_brand": "Redmi", "device_model": "25053RT47C",
-        "device_type": "25053RT47C", "os_version": "16",
-        "version_name": "7.4.7.32", "ua": APP_UA,
-    }
-    if not devices["device_id"].isdigit() or not devices["iid"].isdigit():
-        return [], False
-    ctx = _APP_SEARCH_CTX.get(kw) if page > 1 else None
-    params = {
-        "iid": devices["install_id"], "device_id": devices["device_id"], "ac": "wifi",
-        "channel": "update_64", "aid": "8662", "app_name": "novelread",
-        "version_code": "74732", "version_name": "7.4.7.32", "device_platform": "android",
-        "os": "android", "ssmix": "a", "device_type": "25053RT47C", "device_brand": "Redmi",
-        "language": "zh", "os_api": "36", "os_version": "16", "manifest_version_code": "74732",
-        "resolution": "1280*2772", "dpi": "520", "update_version_code": "74732",
-        "host_abi": "arm64-v8a", "dragon_device_type": "phone", "pv_player": "74732",
-        "compliance_status": "0", "need_personal_recommend": "1", "player_so_load": "1",
-        "is_android_pad_screen": "0",
-        "query": kw, "tab_name": "feed", "search_source": "1",
-        "offset": "0", "count": "10", "use_correct": "true",
-    }
-    if ctx:
-        params["offset"] = str(ctx.get("offset") or (page - 1) * 6)
-        if ctx.get("passback"):
-            params["passback"] = ctx["passback"]
-        if ctx.get("search_id"):
-            params["search_id"] = ctx["search_id"]
-    headers = {
-        "User-Agent": APP_UA, "Accept": "application/json; charset=utf-8,application/x-protobuf",
-        "sdk-version": "2", "x-ss-req-ticket": str(int(time.time() * 1000)),
-    }
-    signed_headers, signed_url = _core_sixgod(
-        _HG_API_HOST + "/reading/bookapi/search/tab/v",
-        params, devices, None, headers)
-    sess = requests.Session()
-    sess.trust_env = False
-    r = sess.get(signed_url, headers=signed_headers, timeout=15)
-    if r.status_code != 200 or not r.content:
-        return [], False
-    j = r.json()
-    if str(j.get("code", -1)) != "0":
-        return [], False
-    tabs = j.get("search_tabs") or []
-    tab = tabs[0] if tabs and isinstance(tabs[0], dict) else {}
-    rows = tab.get("data") or []
-    out, seen = [], set()
-    for cell in rows:
-        if not isinstance(cell, dict):
-            continue
-        sid = _text(cell.get("book_id") or cell.get("search_result_id")
-                    or cell.get("series_id"))
-        if not sid.isdigit() or sid in seen:
-            continue
-        vd = cell.get("video_data")
-        vd = vd[0] if isinstance(vd, list) and vd else (vd if isinstance(vd, dict) else {})
-        detail = cell.get("video_detail") if isinstance(cell.get("video_detail"), dict) else {}
-        inner = vd.get("video_detail") if isinstance(vd.get("video_detail"), dict) else {}
-        cnt = detail.get("episode_cnt") or vd.get("episode_cnt") or inner.get("episode_cnt") or 0
-        try:
-            cnt = int(cnt)
-        except (TypeError, ValueError):
-            cnt = 0
-        if cnt <= 0:  # 新版只保留短剧（有集数）
-            continue
-        hl = cell.get("search_high_light")
-        title = _text(hl.get("title").get("text")) if isinstance(hl, dict) and isinstance(hl.get("title"), dict) else ""
-        title = title or _text(detail.get("series_title")) or _text(vd.get("title")) or _text(inner.get("series_title"))
-        if not title:
-            continue
-        cover = _text(vd.get("cover")) or _text(inner.get("series_cover")) or _text(detail.get("series_cover"))
-        seen.add(sid)
-        out.append({
-            "vod_id": sid, "vod_name": title, "vod_pic": cover,
-            "vod_remarks": "全%s集" % cnt,
-            "vod_content": _text(vd.get("series_intro") or inner.get("series_intro")
-                                 or detail.get("series_intro")),
-        })
-    has_more = bool(tab.get("has_more")) and bool(rows)
-    try:
-        nxt = int(tab.get("next_offset") or 0)
-    except (TypeError, ValueError):
-        nxt = 0
-    if nxt <= 0 and ctx:
-        nxt = int(ctx.get("offset") or 0) + len(rows)
-    if has_more:
-        _APP_SEARCH_CTX[kw] = {
-            "offset": nxt, "passback": _text(tab.get("passback")),
-            "search_id": _text(tab.get("search_id")),
-        }
-        if len(_APP_SEARCH_CTX) > 32:
-            _APP_SEARCH_CTX.clear()
-    return out, has_more
-
-
-# ===== App 直连详情：/novel/player/multi_video_detail/v1（与 sky 版同源，绕开官网风控页）=====
-_APP_DETAIL_HOSTS = (
-    "https://api5-normal-sinfonlineb.fqnovel.com",
-    "https://api5-normal-sinfonlinea.fqnovel.com",
-)
-
-def _app_series_detail(sid, config=None):
-    """App 签名直连取剧集详情，返回与 _hg_sd 同结构的 sd dict；失败返回 {}。"""
-    sid = _text(sid)
-    if not sid.isdigit():
-        return {}
-    cfg = dict(config or {})
-    try:
-        dev = _v51_dev()
-        if dev.get("reg") == 1:
-            # 不能用 setdefault：调用方可能显式传空串，空串不会被覆盖，
-            # 结果设备参数全空、App 详情永远返回空（只能靠官网兜底，慢且易被风控）。
-            if not cfg.get("device_id"):
-                cfg["device_id"] = dev.get("did") or ""
-            if not cfg.get("install_id"):
-                cfg["install_id"] = dev.get("iid") or ""
-    except Exception:
-        pass
-    devices = {
-        "device_id": _text(cfg.get("device_id")), "iid": _text(cfg.get("install_id")),
-        "install_id": _text(cfg.get("install_id")),
-        "device_brand": "Redmi", "device_model": "25053RT47C",
-        "device_type": "25053RT47C", "device_manufacturer": "Xiaomi",
-        "os_version": "16", "version_name": "7.1.3.32", "ua": APP_UA,
-    }
-    if not (devices["device_id"].isdigit() and devices["iid"].isdigit()):
-        return {}
-    params = {
-        "iid": devices["install_id"], "device_id": devices["device_id"], "ac": "wifi",
-        "channel": "update_64", "aid": "8662", "app_name": "novelread",
-        "version_code": "71332", "version_name": "7.1.3.32", "device_platform": "android",
-        "os": "android", "ssmix": "a", "device_type": "25053RT47C", "device_brand": "Redmi",
-        "language": "zh", "os_api": "36", "os_version": "16", "manifest_version_code": "71332",
-        "resolution": "1280*2772", "dpi": "520", "update_version_code": "71332",
-        "host_abi": "arm64-v8a", "dragon_device_type": "phone", "pv_player": "71332",
-        "compliance_status": "0", "need_personal_recommend": "1", "player_so_load": "1",
-        "is_android_pad_screen": "0",
-    }
-    headers = {
-        "User-Agent": APP_UA, "Accept": "application/json; charset=utf-8,application/x-protobuf",
-        "x-xs-from-web": "0", "x-ss-req-ticket": str(int(time.time() * 1000)),
-        "x-tt-request-tag": "t=0;n=0", "sdk-version": "2",
-        "passport-sdk-version": "50561", "x-vc-bdturing-sdk-version": "3.7.2.cn",
-        "Content-Type": "application/json; charset=UTF-8",
-    }
-    body = {
-        "biz_param": {
-            "detail_page_version": 0, "disable_digg_stat": False,
-            "disable_video_relate_book": False, "need_all_video_definition": False,
-            "need_mp4_align": False, "screen_width_px": "900", "source": 7,
-            "use_os_player": False, "use_server_dns": False,
-        },
-        "series_id": sid,
-    }
-    data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    j = {}
-    for host in _APP_DETAIL_HOSTS:
-        try:
-            sh, su = _core_sixgod(host + "/novel/player/multi_video_detail/v1/",
-                                   params, devices, body, headers)
-            sess = requests.Session()
-            sess.trust_env = False
-            r = sess.post(su, headers=sh, data=data, timeout=15)
-            if r.status_code == 200 and r.content:
-                candidate = r.json()
-                if str(candidate.get("code", -1)) == "0":
-                    j = candidate
-                    break
-        except Exception:
-            continue
-    if not j:
-        return {}
-    vd = ((j.get("data") or {}).get(sid) or {}).get("video_data") or {}
-    if not vd:
-        return {}
-    eps = []
-    for e in (vd.get("video_list") or []):
-        if not isinstance(e, dict) or e.get("vid") is None:
-            continue
-        eps.append((e.get("vid_index") or 0, str(e.get("vid"))))
-    eps.sort(key=lambda x: x[0] if x[0] else 0)
-    vids = [v for _, v in eps if v.isdigit()]
-    if not vids:
-        return {}
-    actors = [{"nickname": str(c.get("nickname"))}
-              for c in (vd.get("celebrities") or [])
-              if isinstance(c, dict) and c.get("nickname")]
-    cnt = vd.get("episode_cnt") or len(vids)
-    # App 详情不带官网那种 season_info，但 related_album_id 就是同一个分季组 ID
-    # （sky 版也是这么用的）；映射过去后详情和分季都不必再等官网风控重试。
-    album = str(vd.get("related_album_id") or "")
-    season_idx = vd.get("season_index")
-    si = {}
-    if album:
-        si["series_group_id"] = album
-    if season_idx:
-        try:
-            si["season_index"] = int(season_idx)
-        except Exception:
-            pass
-    return {
-        "series_id": sid,
-        "series_name": str(vd.get("series_title") or ""),
-        "series_cover": str(vd.get("series_cover") or ""),
-        "series_intro": str(vd.get("series_intro") or ""),
-        "episode_right_text": ("全%s集" % cnt) if cnt else "",
-        "episode_cnt": cnt,
-        "celebrities": actors,
-        "vid_list": vids,
-        "season_info": si,
-    }
+_c = [
+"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",
+"JolimMCH0w1W35l1dMihknIHh/+CUrnazQUwXM4EiJDZzuA8oTMD8rmpwD7vyObZLSxKgaUysXIZfycKVwsjiPSA8GqIbDv72r8Pwv8PCgC/If",
+"F70erKqtIIwuO0kOgzoWqwsivwhsJwT8ADk3bVmI7sURiJb1XPLwneXUYBAUk9wQwiLQ2EqKRG9i/IcaAZtBoWTaNwJIWUNcwEUtOHS3iDu8/K",
+"7T62RzJnwg5I2JSkRLPsj6yVL85AVdtZUMTB46Z+gUYMYfljGJc300Wa9TismmigmmFSY1BhiUZiJKO51Soa3bKAhjjCOfI9/pQBSAec5glyaF",
+"JJmTdLkOHyawDQOILtsUBcgcyNkpmrwDL0YuPVt9kamKKdFf5Ry1wkHkzlHCBJVJxRXuXqvFVRCTKlKMqowqkio99BB91srhJcIJYBVUlEpZVK",
+"LpLtndvKo9JwcxJOMci5S1h7BOzmTJqHH7Uj0n6m9JD5kw5MtSekEYf8zME7IdiL/u3y2dupGGYuztFa9VpCLfs5gIJF3BwxCpcTkLcwayFZnP",
+"/IXPe3Quc4oElqTEbMeYlbE+BxT3CR1jhlY9AL0JP2n8wRs7r38szff7ErvLm7ljgENSrhxp95Of7vzbO6zYgW8dPtJcmj+xjIvZuG2hilu+1r",
+"0tNrwKuuvqjuqZdl1TTFVuyJ6h2ppTs8yaptmWrji2qpuqXVcblm3ULaVh2lrDtY2aUqsZqs6YptDSG7bVqrXkuld3zbqrmlZN9bSao1gNw1Jb",
+"Sks2LEOpN1TLa6kNvVHTVNtULa1uWa5r1AsH4pbm/qSlk5q0e+umdGZ7uA4m7viDn+/+6MMpBTg3DHptTS2Cnh7yW1f65pykKaLbsljckh55BH",
+"JI35Hg8dFHpaKmok0Bo1T6piRv8d0SRw5EQAf7AgqQQqAAfw+gQUcjX/Is66eSVHmUPbEqfHRHrUS8JW/VtLqsmOYR3M+hNxT9kHqogc9KTdV1",
+"9XANnw/P1+dlU7w+Ut6ab5hHNPnQAuU1NUWrz8/j86JWP7y4qB/G50PykUPyor7IyrHhaPsoytGFg9KA/PEg7erMAR2scf6yBgNrm6WGKeFWb3",
+"mrnrCOiwgH0kug5uDl09+AyUnwsoolY1je1hC/BMPByBlW6V6PwqOPo4+ToRc6NFAFRAEdbcSBkRbWV8bq4oo2w21wHOioy8Eq5nEADCVWANIs",
+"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",
+"dcua6TA+IniiUYRjdSRD/rQ5l8167bN2Lm7hu3KJUFliDSr4DWeIN++hsr4lYo1w5VzfJOP0q6udkkm2DNqG1oSwpKqKxDNxyKR1hTs8qTU8Hj",
+"oy/Cytkc5opYg/uxhPHHaZyOJT9VwJpxBjiypSZ7hqFzhKuNgpjeqF/X60KcylSgNLrYrmMU4E9RE9H9oDDWmkLhXObEm2j2/hr5LieWaqnXDQ",
+"uLsbmiMpPBekBVRsZfarprlWeW5u5tuRgNZQrsWmGedA5JP1yk6+wR9VOOORuaEtHdiNbtvQGw3xDEWtOqwIGOqZblSrksoc4spyXmuWG1ZJu6",
+"UatTJ+b3vG1aVXQm+CK6bVWfNZMG7Al/xsuJjjR6PdsEOdmg3nw5yqnpPUZyFnJLSQd2SBhmWAaOqcVqYRCWaNSgPW7frF816A71B6m2MkiFh8",
+"fXtDq5/bLZpx0VhzOOVuRUXoqPV79GWth1vgy7TraW/pG9YiPqNmuLSHLE6ps8+3JDrxwKiCRAqdQhJPOgR5pX/tYJdaK2fEXjWkxGa3pzkqeb",
+"QROS+cMaYLfaE6zG5VjJVwW8mfpVV8lFfM+hy0GU575YwOpu4quyXjzrQzPZacpVIJf7pl79rkDY45PW2nXSGx1GmM4dxRs8FfDydWXS9vqlnQ",
+"oj5gspTSGp9DbowUVtpAdajNyBUhp8LCT+eNXVdd3+HouPRlrdWRxjpzqbk25alNYhk3JjQL8nx+SFzVTPVrh9GVjhuHCczot7jWSFm9MMoNSY",
+"uJ25Dj43bDo/V3SqgrmQ5XGr6FV1ux+7wrNcGfqHmxmU6f9RuzpqqOPkTUg0x/WQoZA2jOImBXcH+vVAiNBVyNSmDIo954yT03jivjhlDj9xTz",
+"4ybWtzbK9XIZjbS4tipu1k0tTbOE12tk1bpkx+Ps2tUTrFRSqsMNfTTcbToSBvpobC5qPI/YZYwp53pLaKmr8Zqagtdf0xs1Mocf16w5I1lzpJ",
+"mZlSaZYx5dre05WbokyWXli4KhFmhZgsU5vugiHHNMHmfnJcXcOlmYTyPKps+aa7udIt2AlhqRjNmt19twL8oJ9bW6jCiOIBKxIJSyhoqiNVdS",
+"c2UEPjWnaqrx/YlwfFFLKJJxRCSvSwXiUT1KcFf8xSBVVJtmmpII7ar1mn6nxXOa2Yp5baFxFriuKq1MKCIiYVPVQIxl/kyQqggy/L5mPpv5rK",
+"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",
+"yb8s6iOLN6uNi52cqeeyeCrTo5t/twtjcjPNSmltduFsXtymSztpx54idWV9OOXq7ydly5mxT17kl+Zv91ps6tCVmbt3IoAJOlhn1yPnHMTdWU",
+"lwLXuVteeJpT1tWjaHxvsnd0buzPRFPeBFVb2pmayz0/LzWm1jKHm5n49vHctrJi1M7vCryyrMqyfrL+vHFeHtt0V2ecs8OJM3GXLyYW4ur5zM",
+"GhleSMidJpeb/BJab3M9nJsYPJCZ57rh/aBw8botaK7Xe9LWhJa3Cu3HELvbmmYm7njXzvJPO079Sbc+nLm7nS8XNBqgqVszl9LnPZPa/IU83L",
+"m/P91O3uY32tdru9Wzy7SE03X5zixIFia+e3K2fGqpO5iMaLUmOzUtubKfWtxf5BdtedPLvsbHWd9tGBGL+tXOyt77Vzds7Ixs+Kk9ImP3NeF1",
+"c2950l9+l8xlFLW3OZ9WLucSd6cBIr3SbHMoX42PnpptM64pZKubK0cswrzahcXjq7nbj39oVLy+qCfjn9cv/YSt6jeVeXP1gST2/zZSmezRWz",
+"W3taem6t151eueN2LXNqK7FsbNn3r+b52uX68vOhktu4XN8X7I36TNM61rPH0muSM+und1u76cntinV7W5e8lyjGz26mtuK3OTevFO5TYn6yXJ",
+"yOPU/da1I3avJRzWlPNbideF1buTvOnOvqlHybXZCSjXiVa1kryxvtuxfupmUc7I8dbGt8fdp6OF9cfig97exc3m1PPk9XrC0vDqypsuEK9ZXY",
+"2mV3Y6p0u7nJ3dY75mMikRQP2+3tvHa4tLh0+3ShnyuqlNh2orxUWxY6pdjirZUW0rmdlYXsc/bZ3qhcPieEvFN5ErVUV7Eac0/d5B0XX131ks",
+"y13fve2NLmc8PK2MXDpZx6X72XMiVl06nm9dxUNr788FjbOHfli8PkzPHk2czCuXS2bh69ZuraZe3JeThaa1WX9PUN937PTqb3UyupMVHZeLFK",
+"0Za2ca4nuAnvGdTYalk7LLQO7yfGdp637xpx5Sy+mEAydFPuZHIrS+eZnLm5Lz1kM4ftsYnETa51eZN6aZzmlo8K3NLMc64s6+JCjR/LxQ4up6",
+"aWWmK7e3yxvNvQ7hRpRrtLLp9574K+U+eOL7mWdLw3Zcvi7lodRXjFo5u785Z5fn8hZo8eU8upSX5jIpW9vB27Ke4+8lZxbmXK7j332ptWN52t",
+"7fYS+wI3Nsafzq0+n2YfJo9u292FreWqc/uwdZA48+LA3O3NeqYav3htNm52F4pHZ7k7u81XNuTsa1xWGrtS9zVXl9Ib28nkcdN9OczZBalmLD",
+"9nG9XiWpsrHGTG8kf3c8Xj6oU104qnsscXJxe9VGdij89kRc2sNzOev+ptZxZ2C4eZu8XHtZeF58rN/slU5oV/2avOTTlHk/X13erEhFld3Nu4",
+"ebTHYuetYmdZ236aW9h5PEmuPS+e1R4vzvaOl9LdqYU0F2tr3MV6cmEvOVbNLlr87hSflb11i8OJQj7unLcvo9KGdbSUKa7POLkjZe5gv4MmKT",
+"PqlBUvtAq3nWa+VLgz+Lt63lwWU7Hp5TtLt2qr1sNMaq2dmTPi56v59v2peVlUz4zNB7e1Oba1eiElKpvLXh5TNna43D3VO3XxsSjG1qxa4ul8",
+"7rSWX3u0yu7BwtnNWdMd0yYLj0rpRVt27pv2Qy7+NLFxpsQX1nttTl26fXDTGRQMPDeapcZq82JZi5u7vbOlO/NkYi17kuE9varXx8R04VReWO",
+"HWnVfZMlYL67dT6uTD5pqVPso8TFbu1lcTuXhxcu+uE6tvWzvRsXKSO2oqJbu3sVZEMe7WrVg+mU5vPfRmFlJyY2vCTpydaQ9nF5UnZ0U3X71N",
+"pWzy6f7xzLhsNXYWjXp7eXen3ojv6E/uhJUputwSl79wxNuNXW5KeHjsSoUD57jW5JYW0munk9sCp1f36gvl7La9qLWPlu7vo+fnYkPPxV8r+W",
+"hmeWWymT8RvN3u9K7WuJw67KV39vPPve5kzy6uz5ntXGZSqfV2pk5W5UOpusut7MmqwKsLjec7LtFReNksJR/aW6XNjLWdbCwsvMy4J51zZ090",
+"jjOnWUdaf5rcndg1dicb0Yo3E1lb2Mqtu50147nmZqy1mcJ6+vl8eq7VnLFf13aLud2pw44aWxQatcRWe246cZes8DNb5nmqWWhOP9Zi8fxrdT",
+"Xnxh6SjlmOL9bvN2Quf7b2oO0fPrrPT8+rD7veuTEnd6VnaXkhLowt8k/GQaW7ZLYPy1psZaI4s96yt6t7HW7ZaD5t3i7Xdzc2tl62mgeTR82s",
+"pu1dbBVXxpL5eKo3s62dSUZ3+nKhMpPijCmufp7rpe+a1vZKtr7vnS7wsLSiLNW3bw8mUtKu6Razu7vIIlSylnqh7RyWWxO5+NHB0u7JjbB3Nl",
+"WfNl8Xp+2FrcnF81utYL26srJ9kr2fjL7u7yHFMFtbtZud3elKd/VsqWBqZ+29XNKZ8kLO05vok/i6n6su3z0vH7eXpvf2njrL6fXsxqszGRMy",
+"dwn9Ym/Rykwf7p+WuIXia4M/WF5aKgiLCW45v1St5atrd26hcySedfnDTPymnFXSevLh8eb5jLPm1DH/3ZqGODl2eCI594mTXFNRTm7rjSdBTV",
+"8qYmufu4svprOZ1FGzfeZcGMsnj12jWD++3Z943i9sWiel1T1trzm9/bDOTRTapzsbidvJWDvTcdfFUjmXF15iy62lfNSLLRpH7sumEYWj3IWH",
+"Xvohdblibtxs7KUOE5lSM+furx/t5Z82z7Xb42IZ6Vnv8QY5pNed3ORebn/pJnVxJK1Oba10K2NPC83c0tTE/vOSYj08KC+JLeGoyu1ns36Kr7",
+"4dfxYsu9TYjy67uVY3PrZ6dBCTztPl7tSMmU6YC7H6XPN1bK2eulk4424W2uubRtluccebzr6UKFw0uIlV7a7qpjpR24puVHYP02uVxMtj7O7w",
+"YLt5u5P2VqSj8SjfnarKyvl57V5fTZy9Pi9O3q2cdRqph1xXvVwvJLbuZiYzZr2bFKvprNY2l5u7E0trmWQ0KvXm0tHNM+e81Ksd85c1cXk93z",
+"neF6b01c1Gc1OOVmNni6Yn7I31wsLk/rrypLdWy1sXFndqVXZPVhKXM73b6XPlZiO2+XAu6L2TZn7C2uf3pjti1UzfTyTHsvvFtiGeNx8e9W1V",
+"2txJXorZhuHOGM5973Lv8lBbzF9Y64XChJdztnl2zikomLgtT0w8qTuH2a0Kd6hP3053Tucm4uJzMjdtnund6Kl8cFTROsKG3buVzrX1l7VYt/",
+"tUPDFKl9rzwibHHS2ctoRE9D6e41bWNicSaF7SnLqsj/GqFzHdbe+Xa1srjV71nHMWVrKdx6f1CppYjJX2i6u7dxfxbi72ZCfy/Gpc3eHHHhPm",
+"osK/nN3bzelemVM73YzryHul7Urx4qi3VVlYWl6uLKmF9qPanZL4Yu7u5dETi/Onu5VC7nTLMPZyBxf1w8lFfsI6b+/dHWZl6aCRKbVOj54mNx",
+"OLmdNovM4n9u0ov5tPXbZSu4a1rSjuVC+hFDu3M7sLy91GKvu8sbdVWZzOH22eHbb05L46VvFWzmK9rcyzOn2Yizm1omPtm9rD+aN88HxzeD5W",
+"ft5d1nbik9WF2MrxjuRKG8sL2dftZY5fOHLsoiuvXTZ4OdOLXk7OiPWTie7hXHV91Vydnt46Wpuc6fYUIze5UfA2Kraz6WwqrlRejqz4cvvkxl",
+"Cm73T9Xt+XpFJ2sTA3M203NzdmFpail0uP7W3euHw8VRKd6YtmcWV7eyV2Jm4nn1cvKkKr2J5OH1SWj3uNlRl5c7N42ylN702vtO69V0Mu127j",
+"W9xm+vVgauN8/3n9aeIhc7tqZ/J7xwcPU/tnN0dnS/yBGc3NJSZ2H+9WdyY6sVduOZ5Gsc6MfIqmP/ud6liDv1mpJNfi6sTTa/l84bHTsLUb5e",
+"ikerCJJmBeusD9WqFiXFpLq4v39caCtWI4r7zTWNw/yZv8Pdc7PDm+3a274p2eSCrlRKHWy+fNuFOOOcm4eG6gETtcbi1MdxYLeyWrepGsTCez",
+"bk1Lu73HjZbIKcXWlDe/Wlo9XdrZ696l0ol9Y3VCenjdWstyFWWu93B5Idw9VJ6ldXHyfHJim1vWihtbR3XufCc+vZ7bvU+up9efFf5232m2le",
+"0b88hq7M6p1cPFi9bFmFDKohD6QKvvTXkZP8lq4Wh3Q6wsOxdL02eCMb2WOZ1ZPMie70zcRQ/q1trW6dP+6WtiodLlT85XjOOFna3CmrKWmRSX",
+"Ww9ZY8O9UY+bu9tPUT07dda+aR8c1FeWpRllm2+qufKFuTfpWfb96nra5curY6lKS15pbU/s1Gai9ax6dH++myps68Ltjft6l44arVrKNI9rT3",
+"c7yZflqad4DmlJST5Mp86kREKXn1/GuOba8dpl8+hkrdTbq+9ko8J05u58Yt/L5ewVK9317sTrdDlxm5sT5Ft582b/6fbiPHZ+1FlMTx50EpXT",
+"Wmos9sB13eXccy5rLMp62SxWKgcTFne5c760lN4/eNhbjyvLy9srslYzl8qxkn6x+SB3tzaeJyr+M6i93cvFzbudal242L+bKCeF54kx+fFOyr",
+"/kCvWJ5YNpcW6jOSNvbO/0HlLHB9r5o7bYrXKXcnXsTH6o7EQvpx7Xdg5yeXlvsTd5erazKvQuj7aQn03tWPGt6S7vSWD+NHvRnqyf7dkXRmds",
+"quTe7ebXy65+oz9fvh7eHt1ebvJraAaqX8aczNHD84Ws2Xar27mt7XdLlTm1Y59Nq9Zm43BacNzjorYQe3Za6xvZ6erDutvUn24Xs94EVVsy7q",
+"s9e+/uuJF9bgi1o3K1bT2/cLtlSTkpykIl3qquqlbx+Ojkfsvakcb2cstn+Rk03SivbTWPSsd6+fa0Wa+vF470esKuXarLF/ZO+uX1oP46tdG8",
+"O2np3ouOmnpqW7jLjsV3rN2Zs+2t5s5Enb/I3J5YC/Hs/nZxP7vecJ4zN0fb2aedaFfaVndkq9i8SDQu5OT9Xqpnrwl3ve7h3frtg2x2FuuKaK",
+"8+PJxvP1xuVJeRtEpr3vbL1GJ652h3Qb/fnNl/mNOU9Lq0cjFnGQt398XlrFwTN7MrD73uyX28u32yd7wzpXD37deTjaNc2llV7hfLy2uu7iT2",
+"dmJ7j8fc3GllLFfe3ytO9u6na68lyXhpXnjnxpxVF5UF+bRa3c3tS3o3vjojnF5alc2Nw/WxxMaEIE8vrawXinLvotlLnVS33a3kgjKZnZBL90",
+"eLmd2NcnTr7kyduMtnVia6K7up1e1dXbpz12x7Yf1m01yrV6a8lKnN9SMhfbdh3e1OtcyEMblYO+BqycPU5JyotxOHveXozuV9b1sr59qF0kJx",
+"f+meQxP9G3n7tapGzxR3f3fs3FpZbCXFJ11aqVXHsqfcy9lrqhETD4S2qxXqm97BO6enSytzrdtF8W5iTn9YV5IlsZdSti+ejzan91dvtcyUu1",
+"iqrs7Eekcxfql0/FrQ23Fuun2w9ShulS2x1Ig+jcUXai9W5nDv8OhwP5E7u1fcQjw+dVSUNqry5rJnmKLd2+Si1O1OH9xXHuq53sLK65FkWK+b",
+"jbXuUjndvZx0p4672uJEYmMtNSEW5tK3NW0z5pgvx+uVjeX1OfVR2NrY0csvB+pKvvg6HZtszpiFi9TJwXYnll7O11e8mcjySnF7r7C8XDqzTt",
+"biq7Vy1yi3pKds9UiT5xLRl2zpfmvv+K6dvzw53lt92X9VZzSpszEXa15IZy+5xMTNpGMYW9rzWqJx504VNrUze6Yzc2/XpeJ5LecqZ11vMaEi",
+"1HdQ7DwWLaWLnY0xd2s9bjZnNp0lFAC0c3v57EH3MZeUF29Lh3P82bKbuOjMbdVui+pU9f6yUDzYOZcvohPxzULzVrOnTubS5rHhTCxVts6T9x",
+"NHq/r6Yc2b4e/krHLzrKLNXM4V92LtfamdnL7dn7rR+P1MtzV5dl426ie126nt7kJ6+6myfJOYkq1HobB9vtnKPtUu76QT1XHLWevZrh+ouxeL",
+"53Ehplf0TSGdu10+v3tZq3vm9qlgpF4Xby6iiYup7aPdiYts2+aFUnn/+OShtrl9+WqPPZWf0md73VR2++Hu8WlSfqqd7z8tXa5fPGgyCp/trv",
+"Gw+iw2Xq1Dk+uttjtmZ7fVKV/kzal95XnXnvCEnVM2uqvlkr6+v5JajiYfj6XH6ZPMbWu6/sQLk/Gkm5pUzIP2YzG9mJ3LFITX7ckzbdGVoukd",
+"ZXJjLbe7za9PuaXs8f75YbWip9YPiqKzdNJuL66na5vafmzhxfPCc4pQ2rzM9NY3y73FTZt388eNtX3uYbn5nF5KrZnT+53Uo9iWs/X7manJ9Z",
+"59Odbo3MSXprZ24qmx1sKNsHaY0vZs+ybOC5u7W/vHfLdVW99MpqaWOpmlg/L6gbd2W53qlhcM86SYLqYPjeel5ZnNUjH/oNbM5Pp558a8OOqa",
+"HfvozM5HG81Ddc99SZ7Hiotjh6lV5yHvag/m8kniMdaoF7YuM4nN19q+kzErx/H27pnRPd0p5yqOF0jnK7vcQq+4k4tyXDZd4e1e+uD0ZOF26z",
+"51cVDhWq0NgeNsK/PFh9iHD1bFaLUiRzviPK5sO24kny/VSu18PtpyKu5sxDbaRsIcH48RCPgpuZFSq1RrtY2a5UQBYDbSajcZCIwL3Y8k8MdH",
+"p2bVbSc63mm7c9p4zIeDJj7mKaT50HaMZtN4wChR57weoWjNaDtMf5iW+hg+Or22U7PDle1SwWm1cWWm2kQkXTTuOvXGw3ey9VphpxT5+k9++u",
+"lv/uCrv/z7T7/4w0//9HcRq/nQaNcLTaNRfPjNz3/0y1/81dd/+udf/+ynkf2HdrFeA55FPv3or3/93e/+63d/n2VN0WgVnRbiUKRWb0d26zUn",
+"YtRsuG20280oKZ6NjCME42GW4b4iVhCgj+vog1b4iMCjsdgQ8I+UPcC+VrTPjxBw02l3mjWvjluqGZXSoxPtAzGjEEDjA5hIKipODcGgv4TNkZ",
+"mIFkQQRxjGv+xp3PjQ+xw3jupEo7ISmWPQTEUUif4drEaa/diu50nfNMQ8s1RgxKh0jzp1xfVUUeN4RcnORriepPNSSkjpcM2rgiQJGRWuM0kt",
+"ySkcNxvgTgSVJHUlK3KpNK6hiLyoJZNwvSpqmdVVKQPXKS6b4lal1et+N5GMNesVUYjez0ZqoQGlTI9G7yOLi6g08hxBl0tLkagoIAbUYrFYZB",
+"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",
+"QHNlWXckGoPhc2cBmzfxgpts7k7tvYk7tc9k7Qxs+ctvbPlrw7f8yUOs5GFb8kCwbhMC8bQETzNJKourDU8F0P7XpAL8LvayDc4zC5wXgdPTYb",
+"H4QA4kEzP1n4AlkWf/EdiQP4MjQefpyaISm7YR8IN+yMRunxHMptFy2H0zvIo8G+mhmKqHmuuhWz00Pj00Oj00cj00bj0UgvZ0gPHCKTtCn9ef",
+"vx4aL2Kk7CE+rtsiETJqHfbL+kEn3VCnEPicU2aZGQt8NGpf9fBaDPqU8P4auoBHEvEd9gzwmr8bDgCzEUHxt8PpDT50gznPwO+l3xk6DceYRb",
+"zkwYm0q2yjErUG8QhWqxroSw2kBrUhXw9TL1xN7vcV4nWRY7oGN3g9fIPZvccnM5MCwg/lmhxjQm49e7dwmZdpgyviI5ohaqsxhw7WYRiueszR",
+"3DbZJyC7BGSPgOwQkP0BsjtA9gboKhaeXr23GtMOkivvDGjUKSnELwZOw2D1UVDeWX1+EEhnp6gSLPH2U51HTF6JvBYqddOoRIIw3kQghHhg8X",
+"igYa8tBEWNVoyZTvsb3F6NK9868BLdVYVOe/3sxQYSXcNrARhLb77nrQAE7CCtQ9ERhuTvDXw2G96+ngd8scjcEjFnpLX+awsolJ9HTF9yH9i2",
+"915cH8UvcVckyEXmaesDyfoEU7dYQrygB/KDs8iOOiQoStFjIJB3WJCJhRpfWkogTzVYmek789rqVvBgFniPMMsMcmRTny/ok3RuIvLVj//zp5",
+"//MNJo1tt1s+NGvv75n339n37vV//l33z63p//5ud/gYq/+tN/+OU//eDTH37vq+/9/Vd/9uNP3/uHr/7yj7/+v//u0w//8Vff/4NPP/pvv/n5",
+"jyiyX/3izz/99P+N7Dh2p2V8xC+9//rHf/zphz/91R/886e//S+//NmfRISZGZGPfP0X/yYCfRSFyKcf/4evfvLfP/3L9379Rz/41d/93r9+9/",
+"ffGi/vHBo6aIsQHfhjuAQvoYfl+GB5LhJ95TzOYELzbsmp2FH8lzKIMitZg1eklGrodqvdDAuR3xJyElFQGjTbH0fMhT+waPYR/ckaqAODIm7S",
+"d40jFIAe8kTGCQfGB2A9aSYdpMfaIzGB4MwrI0Pc584sPFgSG9qEIv2umvDPcmebcCt1o/3uFuQYyTXvWO2PDcMqR8cXXcQ9jIS2M9gEHgK2Ca",
+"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",
+"Plj5pJqkfyyFv/JeSK+aRkzf4b/B6sFA=="
+];exec(__import__('zlib').decompress(__import__('base64').b64decode(''.join(_c))).decode('utf-8'))
